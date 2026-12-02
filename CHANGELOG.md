@@ -4,6 +4,34 @@ All notable changes to TA-MQTT should be documented in this file.
 
 ## [Unreleased]
 
+### Security in Unreleased
+
+- Per-input `hec_token` is stored encrypted in Splunk credential storage (`encrypted: true`), removed from the input details panel, and no longer written back in clear text to `inputs.conf` by the input at runtime (H2).
+- Broker `password` and `client_key` are read through the decrypting solnlib `ConfManager` (UCC credential realm), so MQTT authentication and mTLS use the real secrets instead of the `******` mask (M1).
+- HEC endpoint validation: `https://` required, embedded credentials, non-HTTP schemes, whitespace/control characters, fragments and invalid ports rejected; HTTP redirects refused; HEC error logs no longer echo response bodies (M2).
+- MQTT username/password over plain TCP refused unless `allow_plaintext_credentials=1`; a warning is logged at every start when allowed (M3).
+- `allow_insecure_tls=1` now logs a warning at every input start; new `hec_ca_file` input option, with `$SPLUNK_HOME/etc/auth/cacert.pem` trusted by default when present (M4).
+- MQTT payloads over 1 MiB are dropped; the event queue is bounded by a 64 MiB byte budget in addition to `queue_maxsize`; `dvc`/`src` and `action`/`mqtt_message_type` are derived only from short, well-formed ASCII topic segments; the topic filter no longer defaults to `#` (M5).
+- Local splunkd REST calls verify the certificate chain against `$SPLUNK_HOME/etc/auth/cacert.pem` when present (L1).
+- mTLS client certificate/key temp files are deleted immediately after loading, including on error (L2).
+- App write permissions limited to `admin` / `sc_admin` (L3).
+- Local Compose stack publishes Mosquitto and Splunk ports on `127.0.0.1` only; `tools/mosquitto.conf` marked dev/lab only (L8).
+- Added stdlib unit tests: `python3 -m unittest discover -s tests`.
+
+### Changed in Unreleased (breaking)
+
+- MQTT credentials without TLS are refused unless `allow_plaintext_credentials=1` (Configuration → Security (advanced)).
+- No default topic filter: the UI, REST handler and `default/inputs.conf` no longer provide `#`; stanzas without `topic` log an error and do not start.
+- `hec_endpoint` must be `https://` unless `allow_insecure_tls=1`; redirects are not followed.
+- Inputs, stored credentials (`passwords`) and app write access are restricted to `admin` / `sc_admin`; the `power` role loses write access.
+- HEC tokens are encrypted; existing plaintext `hec_token` values are migrated automatically by the UCC REST handler on first listing (no manual step).
+- Local splunkd calls fail if splunkd uses a certificate not signed by `cacert.pem`; add that CA to `cacert.pem` or (dev/lab only) set `allow_insecure_tls=1`.
+
+### Changed in Unreleased
+
+- `tools/run_perf_tests.sh` reads Splunk credentials from `.env`; `tools/jmeter/README.md` documents the automated run.
+- Updated configuration, troubleshooting, setup, security and TLS/mTLS test plan documentation.
+
 ## [2.4.2] - 2026-07-11
 
 ### Added in 2.4.2

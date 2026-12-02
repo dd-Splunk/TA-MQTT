@@ -19,12 +19,15 @@ Authentication matrix
 |    1    |      0      |  set?   |           set            | mTLS (client cert auth)    |
 
 Anonymous access: leave username & password empty on the broker configuration.
+Username/password over plain TCP (use_tls=0) is refused unless
+allow_plaintext_credentials=1 is set in ta_mqtt_settings.conf [security].
 """
 
 from __future__ import annotations
 
 import base64
 import configparser
+import ipaddress
 import json
 import logging
 import os
@@ -35,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -56,6 +60,20 @@ logger = logging.getLogger(__name__)
 _TRUTHY = {"1", "true", "yes", "on"}
 _OUTPUT_MODES = {"modinput_single_event", "hec_batch"}
 _HEC_TOKEN_REGEX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
+# Mask written by UCC in place of encrypted fields (current and legacy forms).
+_ENCRYPTED_PLACEHOLDERS = {"******", "********"}
+_BROKER_CONF_NAME = "ta_mqtt_mqtt_broker"
+_BROKER_CREDENTIAL_REALM = (
+    f"__REST_CREDENTIAL__#TA-MQTT#configs/conf-{_BROKER_CONF_NAME}"
+)
+_BROKER_ENCRYPTED_FIELDS = ("password", "client_key")
+_LOOPBACK_HOSTNAMES = {"localhost", "localhost.localdomain"}
+_HEC_RESPONSE_MAX_READ_BYTES = 64 * 1024
+_HEC_ERROR_TEXT_MAX_CHARS = 100
+_MAX_PAYLOAD_BYTES = 1024 * 1024
+_DEFAULT_QUEUE_MAX_BYTES = 64 * 1024 * 1024
+_CIM_TOPIC_SEGMENT_MAX_LEN = 64
+_CIM_ACTION_SEGMENT_REGEX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$")
 _HEALTH_LOG_INTERVAL_SECS = 60.0
 _QUEUE_GET_TIMEOUT_SECS = 1.0
 _QUEUE_DRAIN_BATCH_SIZE = 200
@@ -133,6 +151,132 @@ def _require_insecure_tls_allowed(feature: str) -> None:
     )
 
 
+def _plaintext_credentials_allowed() -> bool:
+    """Return True when MQTT credentials may be sent over a non-TLS connection."""
+    return _is_true(
+        _read_ta_mqtt_settings_option("security", "allow_plaintext_credentials", "0")
+    )
+
+
+def _check_plaintext_credentials(username: str, use_tls: bool) -> bool:
+    """
+    Enforce the plaintext-credential policy for an MQTT connection.
+
+    Returns True when credentials will be sent in plaintext (allowed by
+    ``allow_plaintext_credentials=1``); raises ValueError when not allowed.
+    """
+    if not username or use_tls:
+        return False
+    if _plaintext_credentials_allowed():
+        return True
+    raise ValueError(
+        "Refusing to send MQTT username/password over a plaintext (non-TLS) "
+        "connection. Enable TLS on the broker connection, or set "
+        "allow_plaintext_credentials=1 in Configuration → Security (advanced) "
+        "or ta_mqtt_settings.conf [security] for dev/lab use only."
+    )
+
+
+def _is_encrypted_placeholder(value: Any) -> bool:
+    return str(value or "").strip() in _ENCRYPTED_PLACEHOLDERS
+
+
+def _splunk_ca_file() -> Optional[str]:
+    """Return ``$SPLUNK_HOME/etc/auth/cacert.pem`` when it exists."""
+    splunk_home = os.environ.get("SPLUNK_HOME", "/opt/splunk")
+    path = os.path.join(splunk_home, "etc", "auth", "cacert.pem")
+    return path if os.path.isfile(path) else None
+
+
+def _is_loopback_host(host: Optional[str]) -> bool:
+    normalized = (host or "").strip().strip("[]").lower()
+    if normalized in _LOOPBACK_HOSTNAMES:
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+def _verified_context_with_ca(ca_file: str, hostname: Optional[str]) -> ssl.SSLContext:
+    """
+    Verifying client context trusting the system store plus *ca_file*.
+
+    Splunk's default server certificates (CN=SplunkServerDefaultCert) do not
+    match loopback host names and predate Python 3.13's VERIFY_X509_STRICT
+    checks, so for loopback targets the chain is still verified but the host
+    name is not.
+    """
+    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    ctx.load_verify_locations(cafile=ca_file)
+    if hasattr(ssl, "VERIFY_X509_STRICT"):
+        ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    if _is_loopback_host(hostname):
+        ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    return ctx
+
+
+def _splunkd_ssl_context() -> ssl.SSLContext:
+    """TLS context for local splunkd management REST calls (localhost only)."""
+    ca_file = _splunk_ca_file()
+    if ca_file and not _insecure_tls_allowed():
+        return _verified_context_with_ca(ca_file, "localhost")
+    # No Splunk CA bundle available, or allow_insecure_tls=1 restores the
+    # legacy behaviour for splunkd certificates signed by another CA.
+    # codeql[py/request-without-certificate-validation]
+    return ssl._create_unverified_context()
+
+
+def _validate_hec_endpoint(raw_url: Any) -> str:
+    """
+    Validate the HEC endpoint URL that receives the HEC token.
+
+    https:// is required (http:// only with allow_insecure_tls=1); embedded
+    credentials, other schemes and malformed URLs are rejected.  Error
+    messages never echo the URL.
+    """
+    url = str(raw_url or "").strip()
+    if not url:
+        raise ValueError("HEC Endpoint is required.")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        raise ValueError("HEC Endpoint must not contain whitespace or control characters.")
+    try:
+        parts = urllib.parse.urlsplit(url)
+        _ = parts.port  # raises ValueError on an invalid port
+    except ValueError:
+        raise ValueError("HEC Endpoint is not a valid URL.")
+
+    scheme = parts.scheme.lower()
+    if scheme == "http":
+        if not _insecure_tls_allowed():
+            raise ValueError(
+                "HEC Endpoint must use https://. Plain http:// requires "
+                "allow_insecure_tls=1 (dev/lab only)."
+            )
+    elif scheme != "https":
+        raise ValueError("HEC Endpoint must be an https:// URL.")
+
+    if "@" in parts.netloc or parts.username is not None or parts.password is not None:
+        raise ValueError("HEC Endpoint must not contain embedded credentials.")
+    if not parts.hostname:
+        raise ValueError("HEC Endpoint must include a host name.")
+    if parts.fragment:
+        raise ValueError("HEC Endpoint must not contain a URL fragment.")
+    return url
+
+
+def _validate_hec_ca_file(raw_path: Any) -> str:
+    path = str(raw_path or "").strip()
+    if not path:
+        return ""
+    if not os.path.isabs(path):
+        raise ValueError("HEC CA Certificate File must be an absolute path.")
+    if not os.path.isfile(path):
+        raise ValueError("HEC CA Certificate File does not exist or is not a file.")
+    return path
+
+
 def _parse_positive_int(raw_value: Any, field_name: str) -> int:
     """Parse and validate positive integer settings values."""
     try:
@@ -200,11 +344,18 @@ def _enrich_envelope_cim(fields: Dict[str, Any]) -> Dict[str, Any]:
     topic = str(fields.get("topic", "") or "")
     parts = topic.split("/")
 
-    if len(parts) >= 4 and parts[2].isalnum():
+    # Topic segments are publisher-controlled; only well-formed short ASCII
+    # values are promoted to indexed CIM fields.
+    if (
+        len(parts) >= 4
+        and parts[2].isascii()
+        and parts[2].isalnum()
+        and len(parts[2]) <= _CIM_TOPIC_SEGMENT_MAX_LEN
+    ):
         fields["dvc"] = parts[2]
         fields["src"] = parts[2]
 
-    if len(parts) >= 4 and parts[3]:
+    if len(parts) >= 4 and _CIM_ACTION_SEGMENT_REGEX.fullmatch(parts[3]):
         fields["mqtt_message_type"] = parts[3]
         fields["action"] = parts[3]
 
@@ -214,6 +365,15 @@ def _enrich_envelope_cim(fields: Dict[str, Any]) -> Dict[str, Any]:
 
     fields["transport"] = "mqtt"
     return fields
+
+
+def _estimate_event_bytes(event_dict: Dict[str, Any]) -> int:
+    """Approximate in-memory size of a queued event (string payload fields + topic)."""
+    total = 0
+    for value in event_dict.values():
+        if isinstance(value, str):
+            total += len(value)
+    return total
 
 
 def _hec_event_parts(event_dict: Dict[str, Any]) -> tuple[Any, Dict[str, Any] | None]:
@@ -239,43 +399,64 @@ def _hec_event_parts(event_dict: Dict[str, Any]) -> tuple[Any, Dict[str, Any] | 
 
 def _get_broker_config(helper, broker_name: str) -> Dict[str, str]:
     """
-    Retrieve a broker stanza from ``ta_mqtt_mqtt_broker.conf`` via the
-    Splunk REST API (splunklib).  The session key is provided by the UCC
-    helper context.
+    Retrieve a broker stanza from ``ta_mqtt_mqtt_broker.conf`` with its
+    encrypted fields (password, client_key) decrypted from Splunk credential
+    storage (UCC realm ``__REST_CREDENTIAL__#TA-MQTT#configs/conf-<conf>``).
+    The session key is provided by the UCC helper context.
     """
     try:
-        import splunklib.client as splunk_client  # type: ignore
+        from solnlib import conf_manager  # type: ignore
     except ImportError as exc:
         raise RuntimeError(
-            "splunklib is not available.  "
+            "solnlib is not available.  "
             "Run 'ucc-gen build' to install dependencies."
         ) from exc
 
     mgmt_port = int(os.environ.get("SPLUNK_MGMT_PORT", "8089"))
     session_key = helper.context_meta.get("session_key", "")
+    if not session_key:
+        raise RuntimeError("Splunk session key is not available.")
 
-    service = splunk_client.connect(
+    manager = conf_manager.ConfManager(
+        session_key,
+        "TA-MQTT",
+        owner="nobody",
+        scheme="https",
         host="localhost",
         port=mgmt_port,
-        token=session_key,
-        owner="nobody",
-        app="TA-MQTT",
-        scheme="https",
+        realm=_BROKER_CREDENTIAL_REALM,
     )
-
-    conf_name = "ta_mqtt_mqtt_broker"
     try:
-        stanza = service.confs[conf_name][broker_name]
-        content = dict(stanza.content)
-        # Remove Splunk internal metadata keys
-        for k in ("eai:acl", "eai:appName", "eai:userName"):
-            content.pop(k, None)
-        return content
-    except KeyError:
+        stanza = manager.get_conf(_BROKER_CONF_NAME).get(broker_name)
+    except (
+        conf_manager.ConfStanzaNotExistException,
+        conf_manager.ConfManagerException,
+    ):
         raise ValueError(
-            f"Broker '{broker_name}' not found in {conf_name}.conf.  "
+            f"Broker '{broker_name}' not found in {_BROKER_CONF_NAME}.conf.  "
             "Please create it on the Configuration → MQTT Brokers page."
         )
+    except (conf_manager.CredentialNotExistException, KeyError, ValueError) as exc:
+        # The conf holds the '******' mask but the credential entry is missing
+        # or unreadable; never authenticate with the mask itself.
+        raise RuntimeError(
+            f"Encrypted credentials for broker '{broker_name}' could not be "
+            "read from Splunk credential storage. Re-enter the password / "
+            "client private key on the broker configuration page."
+        ) from exc
+
+    content = {
+        k: v
+        for k, v in dict(stanza).items()
+        if not str(k).startswith("eai:")
+    }
+    for field_name in _BROKER_ENCRYPTED_FIELDS:
+        if _is_encrypted_placeholder(content.get(field_name)):
+            raise RuntimeError(
+                f"Broker '{broker_name}' field '{field_name}' is still masked "
+                "after decryption. Re-enter it on the broker configuration page."
+            )
+    return content
 
 
 def _splunk_rest_json(helper, method: str, path: str, payload=None) -> Dict[str, Any]:
@@ -295,12 +476,10 @@ def _splunk_rest_json(helper, method: str, path: str, payload=None) -> Dict[str,
         headers={"Authorization": f"Splunk {session_key}"},
         method=method,
     )
-    # Splunk management REST on localhost uses the default self-signed cert.
-    # codeql[py/request-without-certificate-validation]
     with urllib.request.urlopen(
         request,
         timeout=10,
-        context=ssl._create_unverified_context(),
+        context=_splunkd_ssl_context(),
     ) as response:
         response_body = response.read().decode("utf-8", errors="replace")
     if not response_body:
@@ -353,30 +532,6 @@ def _create_hec_token(helper, stanza_name: str, index: str, sourcetype: str) -> 
     return response.get("entry", [{}])[0].get("content", {}).get("token", "")
 
 
-def _persist_input_hec_token(helper, stanza_name: str, hec_token: str) -> None:
-    try:
-        import splunklib.client as splunk_client  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError("splunklib is not available.") from exc
-
-    mgmt_port = int(os.environ.get("SPLUNK_MGMT_PORT", "8089"))
-    session_key = helper.context_meta.get("session_key", "")
-    if not session_key:
-        raise RuntimeError("Splunk session key is not available.")
-
-    service = splunk_client.connect(
-        host="localhost",
-        port=mgmt_port,
-        token=session_key,
-        owner="nobody",
-        app="TA-MQTT",
-        scheme="https",
-    )
-    service.confs["inputs"][f"mqtt_subscriber://{stanza_name}"].update(
-        hec_token=hec_token
-    )
-
-
 def _ensure_runtime_hec_token(
     helper,
     stanza_name: str,
@@ -393,10 +548,14 @@ def _ensure_runtime_hec_token(
             )
         helper.log_info(f"Provisioned Splunk HEC token for input '{stanza_name}'.")
 
-    if current_token != actual_token:
-        _persist_input_hec_token(helper, stanza_name, actual_token)
+    # The token is not written back to inputs.conf: the stored copy is
+    # encrypted by the UCC REST handler on create/edit, and the live token
+    # from splunk_httpinput is authoritative at runtime.
+    if current_token != actual_token and not _is_encrypted_placeholder(current_token):
         helper.log_info(
-            f"Updated persisted HEC token for input '{stanza_name}' to the active Splunk token."
+            f"Stored HEC token for input '{stanza_name}' differs from the active "
+            "Splunk HEC token; using the active token. Re-save the input to "
+            "refresh the stored (encrypted) copy."
         )
 
     return actual_token
@@ -425,11 +584,18 @@ class _TLSSetup:
         return self
 
     def __exit__(self, *_) -> None:
-        for path in self._tmp_files:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        for path in list(self._tmp_files):
+            self._remove_tmp(path)
+
+    def _remove_tmp(self, path: Optional[str]) -> None:
+        if not path:
+            return
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        if path in self._tmp_files:
+            self._tmp_files.remove(path)
 
     # ------------------------------------------------------------------
     def _write_tmp(self, content: str, suffix: str = ".pem") -> str:
@@ -478,9 +644,21 @@ class _TLSSetup:
 
         # ── Optional client cert + key (mTLS) ─────────────────────────────
         if client_cert and client_key:
-            cert_path = self._write_tmp(client_cert, suffix=".cert.pem")
-            key_path = self._write_tmp(client_key, suffix=".key.pem")
-            ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+            if _is_encrypted_placeholder(client_key):
+                raise ValueError(
+                    "Client Private Key is masked ('******'); the decrypted "
+                    "key could not be read from Splunk credential storage."
+                )
+            cert_path: Optional[str] = None
+            key_path: Optional[str] = None
+            try:
+                cert_path = self._write_tmp(client_cert, suffix=".cert.pem")
+                key_path = self._write_tmp(client_key, suffix=".key.pem")
+                ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+            finally:
+                # The SSLContext keeps the loaded key; no need to leave it on disk.
+                self._remove_tmp(key_path)
+                self._remove_tmp(cert_path)
             logger.debug("Loaded client certificate and private key for mTLS.")
         elif client_cert or client_key:
             raise ValueError(
@@ -527,6 +705,13 @@ class _ModInputSingleEventWriter(_EgressWriter):
         self._ew.write_event(splunk_event)
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so the HEC token is never re-sent to another URL."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 class _HecBatchWriter(_EgressWriter):
     """Batch egress writer that sends newline-delimited events to Splunk HEC."""
 
@@ -543,11 +728,13 @@ class _HecBatchWriter(_EgressWriter):
         retry_backoff_ms: int,
         sourcetype: str,
         index: str,
+        ca_file: str = "",
     ) -> None:
         self._helper = helper
         self._endpoint = endpoint
         self._token = token
         self._verify_tls = verify_tls
+        self._ca_file = ca_file
         self._batch_max_events = batch_max_events
         self._batch_max_bytes = batch_max_bytes
         self._flush_interval_ms = flush_interval_ms
@@ -567,6 +754,10 @@ class _HecBatchWriter(_EgressWriter):
         self._hec_retries = 0
         self._closed = False
         self._close_calls = 0
+        self._opener = urllib.request.build_opener(
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=self._build_ssl_context()),
+        )
 
     def _build_hec_payload_line(
         self,
@@ -610,6 +801,10 @@ class _HecBatchWriter(_EgressWriter):
         if not self._endpoint.lower().startswith("https://"):
             return None
         if self._verify_tls:
+            ca_file = self._ca_file or _splunk_ca_file()
+            if ca_file:
+                hostname = urllib.parse.urlsplit(self._endpoint).hostname
+                return _verified_context_with_ca(ca_file, hostname)
             return ssl.create_default_context()
         # Gated by allow_insecure_tls at collect_events(); intentional when allowed.
         # codeql[py/request-without-certificate-validation]
@@ -626,30 +821,35 @@ class _HecBatchWriter(_EgressWriter):
             headers=headers,
             method="POST",
         )
-        ssl_context = self._build_ssl_context()
 
         last_error: Optional[Exception] = None
         for attempt_index in range(self._retry_max_attempts):
             try:
-                with urllib.request.urlopen(
-                    request,
-                    timeout=10,
-                    context=ssl_context,
-                ) as response:
-                    status_code = response.getcode()
-                    response_body = response.read().decode("utf-8", errors="replace")
+                try:
+                    with self._opener.open(request, timeout=10) as response:
+                        status_code = response.getcode()
+                        response_body = response.read(
+                            _HEC_RESPONSE_MAX_READ_BYTES
+                        ).decode("utf-8", errors="replace")
+                except urllib.error.HTTPError as http_error:
+                    # Covers refused redirects (3xx) and 4xx/5xx; the body is
+                    # not logged because it may echo submitted data.
+                    http_error.close()
+                    raise RuntimeError(f"HEC HTTP status={http_error.code}") from None
 
                 if status_code != 200:
-                    raise RuntimeError(
-                        f"HEC HTTP status={status_code} body={response_body[:300]}"
-                    )
+                    raise RuntimeError(f"HEC HTTP status={status_code}")
 
-                parsed_response = json.loads(response_body)
+                try:
+                    parsed_response = json.loads(response_body)
+                except ValueError:
+                    raise RuntimeError("HEC returned a non-JSON response") from None
                 if int(parsed_response.get("code", 1)) != 0:
+                    error_text = str(parsed_response.get("text", ""))
                     raise RuntimeError(
                         "HEC application error "
                         f"code={parsed_response.get('code')} "
-                        f"text={parsed_response.get('text')}"
+                        f"text={error_text[:_HEC_ERROR_TEXT_MAX_CHARS]!r}"
                     )
 
                 self._hec_batches_sent += 1
@@ -752,6 +952,7 @@ def _build_egress_writer(
     hec_flush_interval_ms: int,
     hec_retry_max_attempts: int,
     hec_retry_backoff_ms: int,
+    hec_ca_file: str = "",
 ):
     """Return the active egress writer.
 
@@ -772,6 +973,7 @@ def _build_egress_writer(
             retry_backoff_ms=hec_retry_backoff_ms,
             sourcetype=sourcetype,
             index=index,
+            ca_file=hec_ca_file,
         )
     return _ModInputSingleEventWriter(helper, ew, sourcetype, index)
 
@@ -822,13 +1024,20 @@ def validate_input(helper, definition) -> None:
             raise ValueError(
                 "HEC Endpoint is required when Batch Output Mode is enabled."
             )
+        _validate_hec_endpoint(hec_endpoint)
 
         hec_token = str(params.get("hec_token", "")).strip()
-        if hec_token and not _HEC_TOKEN_REGEX.fullmatch(hec_token):
+        if (
+            hec_token
+            and not _is_encrypted_placeholder(hec_token)
+            and not _HEC_TOKEN_REGEX.fullmatch(hec_token)
+        ):
             raise ValueError(
                 "HEC Token must be 1-64 chars and contain only letters, "
                 "digits, or '-'."
             )
+
+    _validate_hec_ca_file(params.get("hec_ca_file", ""))
 
     _parse_positive_int(
         params.get("hec_batch_max_events", "500"),
@@ -872,7 +1081,14 @@ def collect_events(helper, ew) -> None:
 
     # ── Input parameters ──────────────────────────────────────────────────
     broker_name = helper.get_arg("broker") or ""
-    topic = helper.get_arg("topic") or "#"
+    topic = (helper.get_arg("topic") or "").strip()
+    if not topic:
+        helper.log_error(
+            "Topic Filter is empty; refusing to subscribe. Set an explicit "
+            "topic filter on the input (use '#' only if you intend to "
+            "capture every topic)."
+        )
+        return
     qos = int(helper.get_arg("qos") or 0)
     sourcetype = helper.get_arg("sourcetype") or "mqtt:message"
     index = helper.get_arg("index") or "default"
@@ -923,10 +1139,34 @@ def collect_events(helper, ew) -> None:
     if not client_id:
         client_id = f"splunk-ta-mqtt-{stanza_name}"
 
+    if _insecure_tls_allowed():
+        helper.log_warning(
+            "allow_insecure_tls=1 is active (Configuration → Security). "
+            "MQTT skip_verify, disabled HEC TLS verification, http:// HEC "
+            "endpoints and unverified local splunkd calls are permitted. "
+            "Do not use this setting in production."
+        )
+
+    try:
+        hec_ca_file = _validate_hec_ca_file(helper.get_arg("hec_ca_file") or "")
+    except ValueError as exc:
+        helper.log_error(f"Invalid HEC CA certificate file: {exc}")
+        return
+
     if output_mode == "hec_batch":
         if not hec_endpoint:
             helper.log_error("output_mode='hec_batch' requires hec_endpoint.")
             return
+        try:
+            hec_endpoint = _validate_hec_endpoint(hec_endpoint)
+        except ValueError as exc:
+            helper.log_error(f"Invalid HEC endpoint: {exc}")
+            return
+        if hec_endpoint.lower().startswith("http://"):
+            helper.log_warning(
+                "HEC endpoint uses plain http://; the HEC token and events are "
+                "sent unencrypted (permitted by allow_insecure_tls=1)."
+            )
         try:
             hec_token = _ensure_runtime_hec_token(
                 helper=helper,
@@ -942,7 +1182,7 @@ def collect_events(helper, ew) -> None:
     helper.log_info(
         f"Starting MQTT input  broker={broker_name!r}  topic={topic!r}  "
         f"qos={qos}  client_id={client_id!r}  batch_mode={'1' if batch_mode_enabled else '0'} "
-        f"queue_maxsize={queue_maxsize}"
+        f"queue_maxsize={queue_maxsize} max_payload_bytes={_MAX_PAYLOAD_BYTES}"
     )
 
     # ── Broker configuration ──────────────────────────────────────────────
@@ -957,12 +1197,29 @@ def collect_events(helper, ew) -> None:
     username = (broker_cfg.get("username", "") or "").strip()
     password = (broker_cfg.get("password", "") or "").strip()
 
+    try:
+        plaintext_credentials = _check_plaintext_credentials(
+            username, _is_true(broker_cfg.get("use_tls", "0"))
+        )
+    except ValueError as exc:
+        helper.log_error(f"Broker '{broker_name}' ({host}:{port}): {exc}")
+        return
+    if plaintext_credentials:
+        helper.log_warning(
+            f"Broker '{broker_name}' ({host}:{port}): MQTT username/password "
+            "are sent in PLAINTEXT because TLS is disabled "
+            "(permitted by allow_plaintext_credentials=1). Enable TLS for "
+            "production use."
+        )
+
     # ── Thread-safe event queue ───────────────────────────────────────────
     # MQTT callbacks run in paho's network thread; Splunk's ew.write_event()
-    # should only be called from the main thread → use a queue.
-    event_q: "queue.Queue[Tuple[float, Dict[str, Any]]]" = queue.Queue(
+    # should only be called from the main thread → use a queue.  The queue
+    # is bounded by item count and (via queued_bytes) by approximate size.
+    event_q: "queue.Queue[Tuple[float, Dict[str, Any], int]]" = queue.Queue(
         maxsize=queue_maxsize
     )
+    queue_max_bytes = _DEFAULT_QUEUE_MAX_BYTES
 
     shutdown_evt = threading.Event()
     stats_lock = threading.Lock()
@@ -987,6 +1244,7 @@ def collect_events(helper, ew) -> None:
         "last_drop_warning": 0.0,
         "suppressed_drop_warnings": 0,
         "last_dropped_topic": None,
+        "queued_bytes": 0,
     }
 
     def _safe_qsize() -> int:
@@ -1018,7 +1276,8 @@ def collect_events(helper, ew) -> None:
         with stats_lock:
             runtime_stats["reconnect_attempts"] += 1
 
-    def _log_drop_warning(topic_name: str) -> None:
+    def _log_drop_warning(topic_name: str, reason: str = "Event queue is full") -> None:
+        topic_name = str(topic_name)[:200]
         now_monotonic = time.monotonic()
         with stats_lock:
             runtime_stats["messages_dropped"] += 1
@@ -1039,7 +1298,7 @@ def collect_events(helper, ew) -> None:
         if should_log:
             suppressed_suffix = f" suppressed={suppressed}" if suppressed else ""
             helper.log_warning(
-                "Event queue is full; dropping MQTT message on "
+                f"{reason}; dropping MQTT message on "
                 f"topic={topic_name!r}.{suppressed_suffix} "
                 f"queue_high_water={queue_high_water}. Consider increasing "
                 "throughput or reducing topic breadth."
@@ -1089,6 +1348,7 @@ def collect_events(helper, ew) -> None:
             ]
             reconnect_cooldowns = runtime_stats["reconnect_cooldowns"]
             reconnect_backoff_s = runtime_stats["reconnect_backoff_s"]
+            queued_bytes = runtime_stats["queued_bytes"]
 
             runtime_stats["last_health_log"] = now_monotonic
             runtime_stats["last_logged_received"] = runtime_stats["messages_received"]
@@ -1120,6 +1380,7 @@ def collect_events(helper, ew) -> None:
             f"written_delta={written_delta} dropped_delta={dropped_delta} "
             f"reconnect_delta={reconnect_delta} queue_depth={queue_depth} "
             f"queue_capacity={queue_maxsize} "
+            f"queue_bytes={queued_bytes} queue_max_bytes={queue_max_bytes} "
             f"reconnect_consecutive_failures={reconnect_consecutive_failures} "
             f"reconnect_backoff_s={reconnect_backoff_s:.1f} "
             f"reconnect_cooldowns={reconnect_cooldowns} "
@@ -1171,7 +1432,17 @@ def collect_events(helper, ew) -> None:
 
     def on_message(client, userdata, msg):
         """Decode payload and push a structured dict onto the event queue."""
-        payload_fields = _decode_payload(getattr(msg, "payload", b""))
+        raw_payload = getattr(msg, "payload", b"")
+        if raw_payload is not None and len(raw_payload) > _MAX_PAYLOAD_BYTES:
+            _log_drop_warning(
+                msg.topic,
+                reason=(
+                    f"MQTT payload of {len(raw_payload)} bytes exceeds the "
+                    f"{_MAX_PAYLOAD_BYTES}-byte limit"
+                ),
+            )
+            return
+        payload_fields = _decode_payload(raw_payload)
 
         event_dict = {
             "broker": broker_name,
@@ -1182,13 +1453,25 @@ def collect_events(helper, ew) -> None:
             "retain": bool(msg.retain),
             **payload_fields,
         }
+        event_bytes = _estimate_event_bytes(event_dict)
+        with stats_lock:
+            over_byte_budget = (
+                runtime_stats["queued_bytes"] + event_bytes > queue_max_bytes
+            )
+            if not over_byte_budget:
+                runtime_stats["queued_bytes"] += event_bytes
+        if over_byte_budget:
+            _log_drop_warning(msg.topic, reason="Event queue byte budget is full")
+            return
         try:
-            event_q.put_nowait((time.monotonic(), event_dict))
+            event_q.put_nowait((time.monotonic(), event_dict, event_bytes))
             queue_depth = _safe_qsize()
             with stats_lock:
                 runtime_stats["messages_received"] += 1
             _update_queue_high_water(queue_depth)
         except queue.Full:
+            with stats_lock:
+                runtime_stats["queued_bytes"] -= event_bytes
             _log_drop_warning(msg.topic)
 
     # ── Build MQTT client ─────────────────────────────────────────────────
@@ -1212,21 +1495,26 @@ def collect_events(helper, ew) -> None:
 
     # ── TLS / mTLS setup ──────────────────────────────────────────────────
     with _TLSSetup(broker_cfg) as tls:
-        egress_writer = _build_egress_writer(
-            helper=helper,
-            ew=ew,
-            output_mode=output_mode,
-            sourcetype=sourcetype,
-            index=index,
-            hec_endpoint=hec_endpoint,
-            hec_token=hec_token,
-            hec_verify_tls=hec_verify_tls,
-            hec_batch_max_events=hec_batch_max_events,
-            hec_batch_max_bytes=hec_batch_max_bytes,
-            hec_flush_interval_ms=hec_flush_interval_ms,
-            hec_retry_max_attempts=hec_retry_max_attempts,
-            hec_retry_backoff_ms=hec_retry_backoff_ms,
-        )
+        try:
+            egress_writer = _build_egress_writer(
+                helper=helper,
+                ew=ew,
+                output_mode=output_mode,
+                sourcetype=sourcetype,
+                index=index,
+                hec_endpoint=hec_endpoint,
+                hec_token=hec_token,
+                hec_verify_tls=hec_verify_tls,
+                hec_batch_max_events=hec_batch_max_events,
+                hec_batch_max_bytes=hec_batch_max_bytes,
+                hec_flush_interval_ms=hec_flush_interval_ms,
+                hec_retry_max_attempts=hec_retry_max_attempts,
+                hec_retry_backoff_ms=hec_retry_backoff_ms,
+                hec_ca_file=hec_ca_file,
+            )
+        except (OSError, ssl.SSLError) as exc:
+            helper.log_error(f"Cannot initialise HEC TLS settings: {exc}")
+            return
         if tls.enabled:
             client.tls_set_context(tls.context)
             skip = _is_true(broker_cfg.get("skip_verify", "0"))
@@ -1260,21 +1548,25 @@ def collect_events(helper, ew) -> None:
                 # Drain the event queue, writing events to Splunk
                 while not shutdown_evt.is_set():
                     try:
-                        first_enqueued_at, first_event_dict = event_q.get(
-                            timeout=_QUEUE_GET_TIMEOUT_SECS
-                        )
+                        first_item = event_q.get(timeout=_QUEUE_GET_TIMEOUT_SECS)
                     except queue.Empty:
                         _maybe_log_health()
                         continue
 
-                    pending_items = [(first_enqueued_at, first_event_dict)]
+                    pending_items = [first_item]
                     for _ in range(_QUEUE_DRAIN_BATCH_SIZE - 1):
                         try:
                             pending_items.append(event_q.get_nowait())
                         except queue.Empty:
                             break
+                    with stats_lock:
+                        runtime_stats["queued_bytes"] = max(
+                            0,
+                            runtime_stats["queued_bytes"]
+                            - sum(item[2] for item in pending_items),
+                        )
 
-                    for enqueued_at, event_dict in pending_items:
+                    for enqueued_at, event_dict, _event_bytes in pending_items:
                         egress_writer.write(event_dict=event_dict, host=host, port=port)
                         _record_write(max(0.0, time.monotonic() - enqueued_at))
 

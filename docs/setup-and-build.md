@@ -48,11 +48,16 @@ The value passed to `--ta-version` must match `package/app.manifest`.
 docker compose up -d
 ```
 
-Default ports:
+Default ports (published on the host loopback interface `127.0.0.1` only):
 
-- Mosquitto: `1883`
+- Mosquitto: `1883` (plain), `8883` (TLS), `8884` (mTLS)
 - Splunk Web: `8000`
 - Splunk Management API: `8089`
+
+Use `localhost` from the host machine; the services are not reachable from other
+hosts on the network. To publish from another machine, change the `ports` entries
+in `compose.yml` deliberately, keeping in mind that `tools/mosquitto.conf` allows
+anonymous clients on every listener (dev/lab only).
 
 The local Compose stack is intended for development and testing. It starts:
 

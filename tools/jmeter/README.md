@@ -167,3 +167,20 @@ ramp. Increase `mqtt.clients` and `mqtt.loops` to extend the test window.
 > throughput depends on host CPU, JVM GC, and broker capacity. For Mosquitto
 > running in Docker on the local machine, broker and subscriber saturation
 > typically becomes the bottleneck before 2000 msg/s.
+
+## Automated Stepped Run (`tools/run_perf_tests.sh`)
+
+`tools/run_perf_tests.sh` runs the 1000/1500/2000 msg/s plans in sequence and
+queries Splunk (`https://localhost:8089`) for ingestion results, writing the
+summary to `artifacts/perf-results.txt`.
+
+The Splunk credentials are read from the repo-root `.env` file (see
+`.env.example`): `SPLUNK_PASSWORD` is required and `SPLUNK_USER` defaults to
+`admin`. A variable already exported in your shell takes precedence over `.env`.
+The script exits with an error if `SPLUNK_PASSWORD` is empty; there is no
+default. Credentials are passed to `curl` through a temporary `0600` config
+file, not on the command line.
+
+```bash
+tools/run_perf_tests.sh
+```

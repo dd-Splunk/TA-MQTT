@@ -2,10 +2,12 @@ services:
   mosquitto:
     image: eclipse-mosquitto:2.0
     container_name: mosquitto
+    # Dev only: tools/mosquitto.conf allows anonymous clients, so publish the
+    # broker on the loopback interface of the host only.
     ports:
-      - "1883:1883"
-      - "8883:8883"
-      - "8884:8884"
+      - "127.0.0.1:1883:1883"
+      - "127.0.0.1:8883:8883"
+      - "127.0.0.1:8884:8884"
     volumes:
       - ./tools/mosquitto.conf:/mosquitto/config/mosquitto.conf
       - ./tools/certs/mosquitto:/mosquitto/config/certs
@@ -16,8 +18,8 @@ services:
     platform: linux/amd64
     container_name: splunk
     ports:
-      - "8000:8000"
-      - "8089:8089"
+      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:8089:8089"
     environment:
       SPLUNK_GENERAL_TERMS: --accept-sgt-current-at-splunk-com
       SPLUNK_START_ARGS: --accept-license

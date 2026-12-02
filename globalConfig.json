@@ -75,7 +75,7 @@
                             "label": "Username",
                             "type": "text",
                             "required": false,
-                            "help": "MQTT username. Leave empty for anonymous access.",
+                            "help": "MQTT username. Leave empty for anonymous access. Credentials require Enable TLS/SSL unless Allow plaintext MQTT credentials is enabled under Configuration → Security (advanced).",
                             "validators": [
                                 {
                                     "type": "string",
@@ -257,7 +257,15 @@
                             "type": "checkbox",
                             "required": false,
                             "defaultValue": false,
-                            "help": "When enabled, permits MQTT skip_verify and disabled HEC TLS verification. Keep disabled in production."
+                            "help": "When enabled, permits MQTT skip_verify, disabled HEC TLS verification, http:// HEC endpoints and unverified local splunkd calls. A warning is logged at every input start while enabled. Keep disabled in production."
+                        },
+                        {
+                            "field": "allow_plaintext_credentials",
+                            "label": "Allow plaintext MQTT credentials (dev/lab)",
+                            "type": "checkbox",
+                            "required": false,
+                            "defaultValue": false,
+                            "help": "When enabled, MQTT username/password may be sent to brokers without TLS. A warning is logged at every input start when used. Keep disabled in production."
                         }
                     ]
                 }
@@ -315,8 +323,7 @@
                             "label": "Topic Filter",
                             "type": "text",
                             "required": true,
-                            "defaultValue": "#",
-                            "help": "MQTT topic filter. Use '#' to capture all topics, '+' as a single-level wildcard (e.g. 'sensors/+/temperature').",
+                            "help": "MQTT topic filter (required, no default). Use '+' as a single-level wildcard (e.g. 'sensors/+/temperature'); '#' captures every topic and should be used only on trusted brokers.",
                             "validators": [
                                 {
                                     "type": "string",
@@ -463,7 +470,7 @@
                             "type": "text",
                             "required": false,
                             "defaultValue": "https://localhost:8088/services/collector/event",
-                            "help": "HTTP Event Collector endpoint used when Batch Output Mode is set to HEC batch writer.",
+                            "help": "HTTP Event Collector endpoint used when Batch Output Mode is set to HEC batch writer. Must be https:// without embedded credentials (http:// only with Allow insecure TLS). Redirects are not followed.",
                             "options": {
                                 "display": false
                             },
@@ -473,6 +480,11 @@
                                     "minLength": 0,
                                     "maxLength": 500,
                                     "errorMsg": "HEC Endpoint must be at most 500 characters."
+                                },
+                                {
+                                    "type": "regex",
+                                    "pattern": "^$|^[Hh][Tt][Tt][Pp][Ss]?://[^\\s/@?#]+(/[^\\s#]*)?$",
+                                    "errorMsg": "HEC Endpoint must be an https:// URL without embedded credentials."
                                 }
                             ]
                         },
@@ -481,15 +493,15 @@
                             "label": "HEC Token",
                             "type": "text",
                             "required": false,
-                            "encrypted": false,
-                            "help": "Auto-generated per-input HEC token. Hidden on create/edit forms and shown read-only in the expanded input details.",
+                            "encrypted": true,
+                            "help": "Auto-generated per-input HEC token. Stored encrypted in Splunk credential storage and never shown in the UI.",
                             "options": {
                                 "display": false
                             },
                             "validators": [
                                 {
                                     "type": "regex",
-                                    "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9-]{0,63}$",
+                                    "pattern": "^$|^\\*{6}$|^\\*{8}$|^[A-Za-z0-9][A-Za-z0-9-]{0,63}$",
                                     "errorMsg": "HEC Token must be 1-64 chars and contain only letters, digits, or '-'."
                                 }
                             ]
@@ -504,6 +516,24 @@
                             "options": {
                                 "display": false
                             }
+                        },
+                        {
+                            "field": "hec_ca_file",
+                            "label": "HEC CA Certificate File",
+                            "type": "text",
+                            "required": false,
+                            "help": "Optional absolute path to a PEM CA bundle used to verify the HEC certificate (in addition to the system store). If empty, $SPLUNK_HOME/etc/auth/cacert.pem is used when present. For loopback endpoints the chain is verified but the host name is not.",
+                            "options": {
+                                "display": false
+                            },
+                            "validators": [
+                                {
+                                    "type": "string",
+                                    "minLength": 0,
+                                    "maxLength": 1024,
+                                    "errorMsg": "HEC CA Certificate File must be at most 1024 characters."
+                                }
+                            ]
                         },
                         {
                             "field": "hec_batch_max_events",
@@ -685,12 +715,12 @@
                                 "label": "HEC Endpoint"
                             },
                             {
-                                "field": "hec_token",
-                                "label": "HEC Token"
-                            },
-                            {
                                 "field": "hec_verify_tls",
                                 "label": "Verify HEC TLS"
+                            },
+                            {
+                                "field": "hec_ca_file",
+                                "label": "HEC CA Certificate File"
                             },
                             {
                                 "field": "hec_batch_max_events",

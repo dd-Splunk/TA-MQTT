@@ -1,8 +1,14 @@
 []
-access = read : [ * ], write : [ admin, power ]
+access = read : [ * ], write : [ admin, sc_admin ]
+
+[inputs]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
 
 [inputs/mqtt_subscriber]
-access = read : [ * ], write : [ admin, power ]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
+
+[passwords]
+access = read : [ admin, sc_admin ], write : [ admin, sc_admin ]
 
 [admin/mqtt_broker]
-access = read : [ * ], write : [ admin ]
+access = read : [ * ], write : [ admin, sc_admin ]

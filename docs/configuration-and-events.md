@@ -25,12 +25,19 @@ Fields:
 | --- | --- | --- |
 | `name` | yes | Unique identifier referenced by subscriptions |
 | `host` | yes | Hostname or IP |
-| `port` | yes | Default `1883` (plain MQTT) |
-| `username` | no | Leave empty for anonymous access |
-| `password` | no | Leave empty for anonymous access; stored encrypted |
+| `port` | yes | Default `1883` (plain MQTT); typically `8883` with TLS |
+| `username` | no | Leave empty for anonymous access. Requires **Enable TLS/SSL** unless plaintext credentials are explicitly allowed (see below) |
+| `password` | no | Leave empty for anonymous access; stored encrypted in Splunk credential storage and decrypted only by the input at runtime |
 
 Broker names must start with a letter and contain only letters, digits, and
 underscores.
+
+When `username` is set and `use_tls` is off, the input refuses to connect and
+logs an error, so credentials are never sent over plain TCP by default. For
+dev/lab brokers only, enable **Allow plaintext MQTT credentials (dev/lab)** under
+Configuration → Security (advanced) (`allow_plaintext_credentials = 1` in
+`ta_mqtt_settings.conf` `[security]`); the input then logs a warning at every
+start. Anonymous connections (no username) are not affected.
 
 ### TLS / mTLS
 
@@ -41,11 +48,18 @@ brokers unless your environment uses another port.
 | --- | --- | --- |
 | `use_tls` | no | Encrypt the MQTT transport |
 | `ca_cert` | no | PEM CA to verify the broker; empty uses the system trust store |
-| `client_cert` / `client_key` | no | PEM pair for mutual TLS (mTLS); both required when using client auth |
+| `client_cert` / `client_key` | no | PEM pair for mutual TLS (mTLS); both required when using client auth. `client_key` is stored encrypted |
 | `skip_verify` | no | Skips server certificate validation; requires **Allow insecure TLS** under Configuration → Security (advanced) |
 
 For lab brokers with self-signed certificates, enable **Allow insecure TLS** on the
 Security tab before setting `skip_verify` on the broker.
+
+For mTLS, the client certificate and private key are written to temporary files
+(mode `0600`) only so that Python's `ssl` module can load them. Both files are
+deleted immediately after the key is loaded into the TLS context, including when
+loading fails; the key does not stay on disk while the input runs. If the stored
+private key cannot be decrypted (the masked value `******` is returned), the
+input refuses to start instead of using the mask.
 
 ## Step 2 — Create a Topic Subscription
 
@@ -55,10 +69,25 @@ In `Inputs → MQTT Topic Subscription`:
 | --- | --- | --- |
 | `name` | yes | Subscription name |
 | `broker` | yes | Broker connection name from step 1 |
-| `topic` | yes | MQTT topic filter (`#`, `+` wildcards) |
+| `topic` | yes | MQTT topic filter (`#`, `+` wildcards). No default: set it explicitly; use `#` only on trusted brokers |
 | `qos` | yes | `0`, `1`, or `2` |
 | `index` | yes | Splunk destination index |
 | `sourcetype` | no | Defaults to `mqtt:message` |
+
+Advanced HEC fields (hidden on the create/edit form; defaults in
+`default/inputs.conf`):
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `hec_endpoint` | `https://localhost:8088/services/collector/event` | Must be `https://`. `http://` is accepted only with `allow_insecure_tls = 1` (a warning is logged). URLs with embedded credentials (`user:pass@`), other schemes (`file://`, `ftp://`, …), whitespace or control characters, a `#fragment`, or an invalid port are rejected. HTTP redirects are not followed |
+| `hec_token` | auto-provisioned | Created per input (`ta_mqtt_<input name>`) when the subscription is saved. Stored encrypted in Splunk credential storage, never displayed in the UI (not part of the input details panel) |
+| `hec_verify_tls` | `1` | `0` requires `allow_insecure_tls = 1` |
+| `hec_ca_file` | empty | Optional absolute path to an existing PEM CA bundle, trusted in addition to the system store. When empty, `$SPLUNK_HOME/etc/auth/cacert.pem` is used if present. When one of these CA files is in use and the endpoint is loopback (`localhost`, `127.0.0.0/8`, `::1`), the chain is verified but the host name is not; other hosts are fully verified |
+
+Inputs created before this change may hold a plaintext `hec_token` in
+`local/inputs.conf`. The UCC REST handler moves it into Splunk credential storage
+and replaces it with `******` the first time the inputs are listed (Inputs page
+or input start); no manual step is required.
 
 ### Enable or disable a subscription
 
@@ -70,14 +99,24 @@ launch the modular-input process — no MQTT connection and no message consumpti
 
 Each `mqtt_subscriber` stanza runs as its own modular-input process.
 
-- Loads broker connection settings from `ta_mqtt_mqtt_broker.conf`.
+- Loads broker connection settings from `ta_mqtt_mqtt_broker.conf` and decrypts
+  `password` / `client_key` from Splunk credential storage.
 - Connects to the broker and subscribes to the configured topic filter.
 - The MQTT client receives messages on paho-mqtt's network thread.
-- Messages are queued into a bounded in-memory queue.
+- Payloads larger than 1 MiB (1,048,576 bytes) are dropped with a rate-limited
+  warning.
+- Messages are queued into an in-memory queue bounded both by item count
+  (`queue_maxsize`, default `10000`) and by an approximate byte budget of 64 MiB
+  (string fields of the event, including `payload`, `payload_base64` and
+  `topic`). When either limit is reached, new messages are dropped.
 - The main thread drains that queue and sends batched NDJSON payloads to Splunk
-  HEC (`batch_mode=1`, the default for all inputs).
+  HEC (`batch_mode=1`, the default for all inputs). HTTP redirects from the HEC
+  endpoint are refused, and HEC error logs include only the HTTP status or the
+  HEC `code` plus at most 100 characters of its `text`, never the response body.
 - Per-input HEC tokens are provisioned automatically when a subscription is
-  created.
+  created or edited. At start, the input looks up the active token from
+  Splunk's HTTP Event Collector configuration and uses it; it does not write the
+  token back to `inputs.conf`.
 - Runtime health summaries are logged every 60 seconds.
 
 ## Event Format
@@ -134,10 +173,15 @@ CIM aliases in `props.conf` (search-time, app TA-MQTT) :
 |-----------|--------|
 | `dest` | FIELDALIAS ← `mqtt_host` |
 | `dest_port` | FIELDALIAS ← `port` |
-| `src`, `dvc` | 3ᵉ segment du topic (ingest HEC + EXTRACT fallback) |
+| `src`, `dvc` | 3ᵉ segment du topic, uniquement s'il est alphanumérique ASCII et ≤ 64 caractères (ingest HEC + EXTRACT fallback) |
 | `app` | nom de connexion `broker` (ingest HEC) |
-| `action` | 4ᵉ segment du topic (ingest HEC + EXTRACT fallback) |
+| `action` | 4ᵉ segment du topic, uniquement s'il correspond à `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}` (ingest HEC ; aussi `mqtt_message_type`) |
 | `transport` | constante `mqtt` (ingest HEC) |
+
+Les segments de topic sont contrôlés par l'éditeur MQTT : un segment hors de ces
+règles (Unicode, espaces, `=`, longueur > 64…) n'alimente pas `dvc`/`src` ni
+`action`/`mqtt_message_type`. Les regex search-time de `transforms.conf`
+(`dvc_from_topic`, `mqtt_message_type_from_topic`) appliquent les mêmes limites.
 
 ## Search Examples
 
@@ -170,7 +214,12 @@ Important fields include:
 - `reconnect_delta`
 - `queue_depth`
 - `queue_high_water`
+- `queue_bytes` (approximate bytes currently queued) and `queue_max_bytes`
+  (byte budget, 64 MiB)
 - `lag_avg_ms`
 - `lag_max_ms`
 - `idle_for_s`
-- `last_dropped_topic` when applicable
+- `last_dropped_topic` when applicable (truncated to 200 characters)
+
+The `Starting MQTT input` line also logs `queue_maxsize` and
+`max_payload_bytes` (1048576).

@@ -102,6 +102,10 @@ Validate:
 
 - Runtime log shows connect/subscribe success for `tls_client_validate`
 - Splunk search finds marker
+- No client cert/key temp file remains on the Splunk host while the input runs:
+  `ls "${TMPDIR:-/tmp}"/ta_mqtt_*.pem` (temp directory of the `splunkd` user)
+  returns nothing. The files (`ta_mqtt_*.cert.pem`, `ta_mqtt_*.key.pem`, mode
+  `0600`) are deleted right after the key is loaded.
 
 ## Phase D — Negative tests (TLS)
 
@@ -124,6 +128,18 @@ Expected:
 - Connection rejected due to cert validation
 - No indexed event for marker `tls-negative-hostname-001`
 
+### D3. Plaintext credentials refused
+
+Use a broker stanza with `username`/`password` set and `use_tls=0`, with
+`allow_plaintext_credentials=0` (default).
+
+Expected:
+
+- Input logs `Refusing to send MQTT username/password over a plaintext (non-TLS) connection`
+  and does not connect
+- With `allow_plaintext_credentials=1` (dev/lab only) the input connects and logs a
+  `PLAINTEXT` warning at start; record as non-compliant for production
+
 ## Phase E — Negative tests (mTLS)
 
 ### E1. Missing client cert
@@ -143,6 +159,7 @@ Expected:
 
 - TLS/auth failure before message flow
 - No indexed event for marker `mtls-negative-bad-client-key-001`
+- No `ta_mqtt_*.pem` temp file left behind after the failure
 
 ## Optional control (non-production)
 
@@ -167,7 +184,8 @@ Use the template in `docs/test-evidence-mqtt-tls-mtls.md`.
 ## Exit criteria
 
 - Both positive paths pass (`C1`, `C2`)
-- All negative paths fail safely with no ingestion (`D1`, `D2`, `E1`, `E2`)
+- All negative paths fail safely with no ingestion (`D1`, `D2`, `D3`, `E1`, `E2`)
+- No client cert/key temp files left on disk (`C2`, `E2`)
 - Evidence recorded for all scenarios
 - Recommended production settings documented:
   - `use_tls=1`
