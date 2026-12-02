@@ -477,24 +477,6 @@
                             ]
                         },
                         {
-                            "field": "hec_token",
-                            "label": "HEC Token",
-                            "type": "text",
-                            "required": false,
-                            "encrypted": false,
-                            "help": "Auto-generated per-input HEC token. Hidden on create/edit forms and shown read-only in the expanded input details.",
-                            "options": {
-                                "display": false
-                            },
-                            "validators": [
-                                {
-                                    "type": "regex",
-                                    "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9-]{0,63}$",
-                                    "errorMsg": "HEC Token must be 1-64 chars and contain only letters, digits, or '-'."
-                                }
-                            ]
-                        },
-                        {
                             "field": "hec_verify_tls",
                             "label": "Verify HEC TLS Certificate",
                             "type": "checkbox",
@@ -572,8 +554,8 @@
                             "validators": [
                                 {
                                     "type": "regex",
-                                    "pattern": "^[0-9]+$",
-                                    "errorMsg": "HEC Retry Attempts must be a non-negative integer."
+                                    "pattern": "^[1-9][0-9]*$",
+                                    "errorMsg": "HEC Retry Attempts must be a positive integer."
                                 }
                             ]
                         },
@@ -683,10 +665,6 @@
                             {
                                 "field": "hec_endpoint",
                                 "label": "HEC Endpoint"
-                            },
-                            {
-                                "field": "hec_token",
-                                "label": "HEC Token"
                             },
                             {
                                 "field": "hec_verify_tls",

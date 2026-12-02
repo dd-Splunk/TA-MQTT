@@ -38,6 +38,13 @@ jobs:
               with:
                   python-version: "3.13"
 
+            - name: Run unit tests
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  python3 -m pip install --quiet pytest paho-mqtt
+                  python3 -m pytest tests -q
+
             - name: Extract app version
               id: version
               shell: bash

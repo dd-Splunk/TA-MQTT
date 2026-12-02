@@ -1,5 +1,7 @@
 # TA-MQTT Static Analysis (2026-03-14)
 
+> **Historical document.** Written during the R1 batch-egress work (2026-03). Retry behavior, token handling and metrics have since changed (see `CHANGELOG.md` and [Configuration and Events](configuration-and-events.md)); `artifacts/` files referenced here are local and not tracked in the repository.
+
 ## Scope
 
 Static review of the current TA runtime path for MQTT ingestion into Splunk.
@@ -57,7 +59,7 @@ Why it matters:
 
 ### P2 — Reconnect strategy is fixed-delay only
 
-Reconnect sleeps are fixed (`time.sleep(interval)`) without backoff/jitter.
+Reconnect sleeps are fixed (`time.sleep(interval)`) without backoff/jitter. (Historical finding; reconnect waits are now interruptible and mid-session disconnects trigger the backoff.)
 
 Why it matters:
 

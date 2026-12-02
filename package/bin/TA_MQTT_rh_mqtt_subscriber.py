@@ -1,3 +1,4 @@
+import functools
 import json
 import logging
 import os
@@ -22,6 +23,21 @@ util.remove_http_proxy_env_vars()
 _HEC_COLLECTION_PATH = "/servicesNS/nobody/splunk_httpinput/data/inputs/http"
 
 
+@functools.lru_cache(maxsize=1)
+def _splunk_mgmt_ssl_context():
+    """Verified TLS context for the local Splunk management port.
+
+    Trusts Splunk's own CA ($SPLUNK_HOME/etc/auth/cacert.pem) when present; the
+    hostname check is skipped because the default cert is not issued for
+    "localhost".
+    """
+    splunk_home = os.environ.get("SPLUNK_HOME") or "/opt/splunk"
+    cafile = os.path.join(splunk_home, "etc", "auth", "cacert.pem")
+    ctx = ssl.create_default_context(cafile=cafile if os.path.isfile(cafile) else None)
+    ctx.check_hostname = False
+    return ctx
+
+
 def _splunk_rest_request(session_key, method, path, payload=None):
     mgmt_port = int(os.environ.get("SPLUNK_MGMT_PORT", "8089"))
     url = f"https://localhost:{mgmt_port}{path}"
@@ -35,11 +51,9 @@ def _splunk_rest_request(session_key, method, path, payload=None):
         headers={"Authorization": f"Splunk {session_key}"},
         method=method,
     )
-    # Splunk management REST on localhost uses the default self-signed cert.
-    # codeql[py/request-without-certificate-validation]
     with urllib.request.urlopen(
         request,
-        context=ssl._create_unverified_context(),
+        context=_splunk_mgmt_ssl_context(),
         timeout=10,
     ) as response:
         response_body = response.read().decode("utf-8")
@@ -218,15 +232,6 @@ fields = [
         ),
     ),
     field.RestField(
-        "hec_token",
-        required=False,
-        encrypted=False,
-        default=None,
-        validator=validator.Pattern(
-            regex=r"""^$|^[A-Za-z0-9][A-Za-z0-9-]{0,63}$""",
-        ),
-    ),
-    field.RestField(
         "hec_verify_tls",
         required=False,
         encrypted=False,
@@ -266,7 +271,7 @@ fields = [
         encrypted=False,
         default="5",
         validator=validator.Pattern(
-            regex=r"""^[0-9]+$""",
+            regex=r"""^[1-9][0-9]*$""",
         ),
     ),
     field.RestField(
@@ -293,6 +298,8 @@ endpoint = DataInputModel("mqtt_subscriber", model)
 class MQTTSubscriberHandler(AdminExternalHandler):
     @staticmethod
     def _ensure_hec_token(session_key, stanza_id, payload):
+        """Provision the per-input HEC token. It is looked up at runtime and
+        intentionally never written into inputs.conf."""
         batch_mode = str(payload.get("batch_mode", "1")).strip()
         if batch_mode != "1":
             return
@@ -304,7 +311,7 @@ class MQTTSubscriberHandler(AdminExternalHandler):
             raise RuntimeError(
                 f"Failed to provision a Splunk HEC token for input '{stanza_id}'."
             )
-        payload["hec_token"] = hec_token
+        payload.pop("hec_token", None)
 
     def create_hook(self, session_key, config_name, stanza_id, payload):
         self._ensure_hec_token(session_key, stanza_id, payload)

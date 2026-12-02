@@ -21,7 +21,7 @@ Report security issues privately using one of the following channels:
    https://github.com/dd-Splunk/TA-MQTT/security/advisories/new
 
 2. **Email:**  
-   dodessy@cisco.com  
+   noreply@example.com  
    Subject: `[TA-MQTT Security]`
 
 Include:
@@ -59,6 +59,9 @@ Out of scope:
 
 ## Secure Usage Notes
 
+- The HEC token is resolved at runtime and is not persisted in `inputs.conf`; delete any legacy `hec_token` entries from `local/inputs.conf`.
+- `hec_endpoint` must be https unless `allow_insecure_tls=1`.
+- Topic-derived CIM fields (`dvc`, `src`, `action`, `app`) are publisher-controlled; do not use them for trust decisions.
 - Do not enable `skip_verify` or disable HEC TLS verification in production unless `allow_insecure_tls=1` is explicitly set under **Configuration → Security (advanced)** for dev/lab only.
 - Store broker credentials and client private keys in Splunk credential storage; never commit them to source control.
 - Install add-ons only from official [GitHub Releases](https://github.com/dd-Splunk/TA-MQTT/releases) and verify the published `TA-MQTT-x.y.z.spl.sha256` checksum file.

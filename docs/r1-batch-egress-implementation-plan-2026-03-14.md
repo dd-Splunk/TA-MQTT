@@ -1,5 +1,7 @@
 # R1 Implementation Plan — Optional Batch Egress Mode
 
+> **Historical document.** Written during the R1 batch-egress work (2026-03). Retry behavior, token handling and metrics have since changed (see `CHANGELOG.md` and [Configuration and Events](configuration-and-events.md)); `artifacts/` files referenced here are local and not tracked in the repository.
+
 Date: 2026-03-14  
 Branch: `feature/r1-batch-egress-planning`
 
@@ -45,7 +47,7 @@ Add fields to `globalConfig.json` service entity:
 
 - `batch_mode` (singleSelect): `0` = modular-input single-event writer, `1` = HEC batch writer
 - `hec_endpoint` (text): default `https://localhost:8088/services/collector/event`
-- `hec_token` (text, encrypted)
+- ~~`hec_token`~~ (removed: no longer persisted; the token is resolved at runtime)
 - `hec_verify_tls` (checkbox, default true)
 - `hec_batch_max_events` (text/int, default 500)
 - `hec_batch_max_bytes` (text/int, default 1048576)
@@ -163,7 +165,7 @@ Extend runtime summary logs with batch mode fields:
 - Publisher result: `300442` published, `0` publish/connect/disconnect errors, final script-reported throughput `4917.16 msgs/s` over `61.1s`.
 - Splunk indexed result for the exact test topic: `300442` (`100.00%` coverage).
 - Runtime summary rollup reported `recv_total=300451`, `written_total=300451`, `dropped_total=0`.
-- Root-cause note for earlier false-negative run: broker stanza `mc` initially pointed to external `192.168.1.21:1883`; repointing to `mosquitto:1883` restored valid end-to-end measurement.
+- Root-cause note for earlier false-negative run: broker stanza `mc` initially pointed to external `broker.example.com:1883`; repointing to `mosquitto:1883` restored valid end-to-end measurement.
 
 ## Rollout Strategy
 
@@ -189,3 +191,10 @@ Extend runtime summary logs with batch mode fields:
 1. Should HEC batch become default later, or remain opt-in long-term?
 2. Preferred failure policy after max retries: drop, block, or fallback to modular-input writer?
 3. Required ordering guarantees under retry conditions.
+
+
+## Update: robustness and security changes
+
+- Failed batches are kept in a bounded retry buffer and retried with non-blocking exponential backoff; `messages_written` counts confirmed deliveries, `messages_failed` counts dropped events.
+- `hec_endpoint` must be https (http only with `allow_insecure_tls`); management-port calls verify TLS against `$SPLUNK_HOME/etc/auth/cacert.pem`.
+- Payloads over 256 KiB are truncated (`payload_truncated`).

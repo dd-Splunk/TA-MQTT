@@ -59,6 +59,17 @@ In `Inputs → MQTT Topic Subscription`:
 | `qos` | yes | `0`, `1`, or `2` |
 | `index` | yes | Splunk destination index |
 | `sourcetype` | no | Defaults to `mqtt:message` |
+| `mqtt_client_id` | no | MQTT client ID; `AUTO` (default) derives one per input |
+| `interval` | no | Seconds to wait before reconnecting after a connection loss (default `30`; non-numeric values fall back to `30`) |
+| `queue_maxsize` | no | Bounded in-memory queue size (default `10000`); messages are dropped when full |
+| `batch_mode` | no | `1` (default) sends batched NDJSON to HEC |
+| `hec_endpoint` | no | HEC event endpoint (default `https://localhost:8088/services/collector/event`); must be https unless **Allow insecure TLS** is enabled |
+| `hec_verify_tls` | no | Verify the HEC certificate (default on); disabling requires **Allow insecure TLS** |
+| `hec_batch_max_events` | no | Max events per batch (default `500`) |
+| `hec_batch_max_bytes` | no | Max bytes per batch (default `1048576`) |
+| `hec_flush_interval_ms` | no | Flush a partial batch after this many ms (default `250`) |
+| `hec_retry_max_attempts` | no | Delivery attempts per batch, minimum `1` (default `5`) |
+| `hec_retry_backoff_ms` | no | Initial retry backoff in ms (default `200`), doubled per attempt up to 60s |
 
 ### Enable or disable a subscription
 
@@ -77,19 +88,28 @@ Each `mqtt_subscriber` stanza runs as its own modular-input process.
 - The main thread drains that queue and sends batched NDJSON payloads to Splunk
   HEC (`batch_mode=1`, the default for all inputs).
 - Per-input HEC tokens are provisioned automatically when a subscription is
-  created.
+  created. The token is not stored in `inputs.conf`; the input looks it up at
+  runtime.
+- Failed HEC batches are kept in a bounded retry buffer and retried with
+  non-blocking exponential backoff. Batches still undelivered after
+  `hec_retry_max_attempts` (or evicted when the buffer is full) are dropped and
+  counted as failed.
+- On SIGTERM/SIGINT the input flushes buffered events before exiting. A broker
+  disconnect triggers the reconnect backoff/cooldown logic.
 - Runtime health summaries are logged every 60 seconds.
 
 ## Event Format
 
 TA-MQTT writes a JSON envelope for each MQTT message. The `payload` value is
-stored as a string exactly as received from MQTT. The add-on does not parse the
-payload into indexed fields during ingestion.
+stored as a string as received from MQTT (payloads over 256 KiB are truncated and
+flagged with `payload_truncated` / `payload_original_bytes`). See
+[Field Extraction Behavior](#field-extraction-behavior) for how JSON bodies are
+handled.
 
 ```json
 {
   "broker": "mc",
-  "mqtt_host": "192.168.1.21",
+  "mqtt_host": "broker.example.com",
   "port": 1883,
   "topic": "home/devices/0123549ADEAA1D11EE/telemetry",
   "qos": 0,
@@ -128,16 +148,16 @@ Reload `props.conf` / `transforms.conf` without restarting Splunk:
 http://localhost:8000/en-US/debug/refresh
 ```
 
-CIM aliases in `props.conf` (search-time, app TA-MQTT) :
+CIM aliases in `props.conf` (search-time, app TA-MQTT):
 
-| Champ CIM | Source |
+| CIM field | Source |
 |-----------|--------|
-| `dest` | FIELDALIAS ← `mqtt_host` |
-| `dest_port` | FIELDALIAS ← `port` |
-| `src`, `dvc` | 3ᵉ segment du topic (ingest HEC + EXTRACT fallback) |
-| `app` | nom de connexion `broker` (ingest HEC) |
-| `action` | 4ᵉ segment du topic (ingest HEC + EXTRACT fallback) |
-| `transport` | constante `mqtt` (ingest HEC) |
+| `dest` | FIELDALIAS from `mqtt_host` |
+| `dest_port` | FIELDALIAS from `port` |
+| `src`, `dvc` | 3rd topic segment (HEC ingest-time field; `REPORT-dvc` search-time fallback) |
+| `app` | `broker` connection name (HEC ingest-time field) |
+| `action` | 4th topic segment (HEC ingest-time field; `REPORT-mqtt_message_type` fallback) |
+| `transport` | constant `mqtt` (HEC ingest-time field) |
 
 ## Search Examples
 
@@ -165,12 +185,21 @@ performance testing.
 Important fields include:
 
 - `recv_delta`
-- `written_delta`
+- `written_delta` (events confirmed delivered to HEC)
+- `failed_delta` (events dropped after HEC delivery failed)
 - `dropped_delta`
 - `reconnect_delta`
+- `reconnect_consecutive_failures`, `reconnect_backoff_s`, `reconnect_cooldowns`
+- `queue_capacity`
 - `queue_depth`
 - `queue_high_water`
 - `lag_avg_ms`
 - `lag_max_ms`
 - `idle_for_s`
 - `last_dropped_topic` when applicable
+
+## Security notes
+
+- Topic-derived CIM fields (`dvc`, `src`, `action`, `app`) come from the MQTT topic and are controlled by the publisher; treat them as untrusted.
+- The HEC token is not stored in `inputs.conf`; it is resolved at runtime. Remove any stale `hec_token` entries from existing `local/inputs.conf` files.
+- `hec_endpoint` must use https unless `allow_insecure_tls` is enabled. Payloads over 256 KiB are truncated and flagged with `payload_truncated`.

@@ -107,7 +107,8 @@ docker compose exec -T --user 0 splunk bash -lc "tail -n 50 /opt/splunk/var/log/
 Useful fields:
 
 - `recv_delta`: messages received from the broker during the summary window
-- `written_delta`: messages successfully written to Splunk during the window
+- `written_delta`: messages confirmed delivered to Splunk HEC during the window
+- `failed_delta`: messages dropped because HEC delivery failed after all retries (or the retry buffer overflowed)
 - `dropped_delta`: messages dropped because the in-memory queue was full
 - `reconnect_delta`: reconnect attempts during the window
 - `queue_depth`: queue depth at the moment of logging
@@ -123,6 +124,7 @@ How to interpret them:
 - Rising `queue_high_water` means sustained pressure even if `dropped_delta` is still zero.
 - Non-zero `dropped_delta` means the input has exceeded its current throughput capacity.
 - High `lag_avg_ms` or `lag_max_ms` means events are waiting in the queue too long before being written.
+- Non-zero `failed_delta` means HEC is unreachable or rejecting events: check `hec_endpoint`, the HEC token/global HEC setting, and the TLS settings.
 - Repeated `reconnect_delta` increases suggest broker instability or connection churn.
 
 If queue pressure is visible:
@@ -160,15 +162,22 @@ ValueError: HEC TLS verification disabled is disabled by default. Set allow_inse
 
 ## Input fails with broker not found
 
-If the log shows an error similar to `Broker '<name>' not found in ta_mqtt_mqtt_broker.conf`,
+If the log shows an error similar to `Broker '<name>' not found`,
 the input stanza references a broker name that does not exist in the broker
 configuration set.
 
 Verify that:
 
-1. The broker was created on `Configuration > MQTT Brokers`.
+1. The broker was created on `Configuration → Broker Connections`.
 2. The input's `broker` field matches the broker stanza name exactly.
 3. Local Docker test config under `.splunk-persist/TA-MQTT-local/` is consistent if you are bind-mounting local configs.
+
+## Input fails with an invalid HEC endpoint or stanza name
+
+`hec_endpoint` must be an https URL with a host (http only when **Allow insecure
+TLS** is enabled) and must not embed credentials. A stale `hec_token` in
+`local/inputs.conf` is ignored; remove it. The input also needs its stanza name
+from the Splunk modular-input context and fails fast without it.
 
 ## Local Docker broker does not accept connections
 
@@ -229,8 +238,7 @@ index=_internal source=*splunkd* (component=PersistentScript OR component=ExecPr
 
 The UCC-generated Monitoring dashboard is post-processed by `additional_packaging()`
 in `additional_packaging.py` (invoked after `cleanup_output_files()` during
-`ucc-gen build`).
-to use a single global time token (`global_time`) and 60s auto-refresh.
+`ucc-gen build`). It rewrites the dashboard to use a single global time token (`global_time`) and 60s auto-refresh.
 
 After changing dashboard packaging logic:
 

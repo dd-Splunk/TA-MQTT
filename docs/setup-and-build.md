@@ -42,6 +42,15 @@ Output is generated at `output/TA-MQTT/`. A successful build must include
 The value passed to `--ta-version` must match `package/app.manifest`.
 `package/app.manifest` is the source of truth for the add-on version.
 
+## Run Unit Tests
+
+```bash
+python -m pip install pytest paho-mqtt
+python -m pytest tests -q
+```
+
+CI runs the same suite before building.
+
 ## Start Splunk with Docker Compose
 
 ```bash

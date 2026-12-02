@@ -2,7 +2,7 @@
 
 Execution branch: `testplan/tls-mtls-broker-validation`
 Date: 2026-03-17
-Tester: Copilot + dodessy
+Tester: Copilot + maintainer
 Environment: Docker local stack (`mosquitto`, `splunk`)
 
 | ID | Scenario | Broker Stanza | Input Stanza | Marker | Expected | Observed | Search Result | Pass/Fail | Notes |

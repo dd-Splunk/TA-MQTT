@@ -35,6 +35,7 @@ Local development and CI builds are pinned to Python 3.13.
 - `globalConfig.json`: UCC UI schema for broker and input configuration
 - `output/TA-MQTT/`: generated build output mounted into the Splunk container
 - `tools/`: local development utilities, including the JMeter starter assets, the fallback Python load generator, and Mosquitto config
+- `tests/`: pytest unit tests (`python -m pytest tests -q`)
 - `docs/`: operator and developer documentation
 
 ## Documentation
@@ -48,6 +49,9 @@ Local development and CI builds are pinned to Python 3.13.
 - [JMeter Migration Status](docs/jmeter-migration.md)
 - [TLS/mTLS Test Plan](docs/test-plan-mqtt-tls-mtls.md)
 - [TLS/mTLS Test Evidence](docs/test-evidence-mqtt-tls-mtls.md)
+- [Performance Report (2026-03-11)](docs/performance-report-2026-03-11.md) — historical
+- [Static Analysis (2026-03-14)](docs/static-analysis-2026-03-14.md) and [executive summary (FR)](docs/executive-summary-static-analysis-fr-2026-03-14.md) — historical
+- [R1 Batch Egress Plan](docs/r1-batch-egress-implementation-plan-2026-03-14.md) and [Smoke Validation](docs/r1-smoke-validation-2026-03-14.md) — historical
 
 ## CI/CD and Releases
 

@@ -24,17 +24,20 @@ Anonymous access: leave username & password empty on the broker configuration.
 from __future__ import annotations
 
 import base64
+import collections
 import configparser
+import functools
 import json
 import logging
+import math
 import os
 import queue
-import re
+import signal
 import ssl
-import sys
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
@@ -55,7 +58,6 @@ logger = logging.getLogger(__name__)
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _OUTPUT_MODES = {"modinput_single_event", "hec_batch"}
-_HEC_TOKEN_REGEX = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,63}$")
 _HEALTH_LOG_INTERVAL_SECS = 60.0
 _QUEUE_GET_TIMEOUT_SECS = 1.0
 _QUEUE_DRAIN_BATCH_SIZE = 200
@@ -66,6 +68,18 @@ _RECONNECT_BACKOFF_BASE_SECS = 1.0
 _RECONNECT_BACKOFF_MAX_SECS = 300.0
 _RECONNECT_COOLDOWN_FAILURE_THRESHOLD = 5
 _RECONNECT_COOLDOWN_SECS = 120.0
+_DEFAULT_RECONNECT_INTERVAL_SECS = 30.0
+# Per-message payload cap; larger payloads are truncated and flagged.
+_MAX_PAYLOAD_BYTES = 256 * 1024
+# Bound on batches kept for retry while HEC is unavailable (oldest dropped first).
+_MAX_PENDING_RETRY_BYTES = 64 * 1024 * 1024
+_CLOSE_DRAIN_TIMEOUT_SECS = 15.0
+_HEC_REQUEST_TIMEOUT_SECS = 10
+_HEC_RETRY_BACKOFF_MAX_SECS = 60.0
+
+
+def _splunk_home() -> str:
+    return os.environ.get("SPLUNK_HOME") or "/opt/splunk"
 
 
 def _is_true(value: Any) -> bool:
@@ -81,7 +95,7 @@ def _read_ta_mqtt_settings_option(
     default: str = "0",
 ) -> str:
     """Read a TA-MQTT settings value from local/default ta_mqtt_settings.conf."""
-    splunk_home = os.environ.get("SPLUNK_HOME", "/opt/splunk")
+    splunk_home = _splunk_home()
     default_path = os.path.join(
         splunk_home,
         "etc",
@@ -106,8 +120,12 @@ def _read_ta_mqtt_settings_option(
     return default
 
 
+@functools.lru_cache(maxsize=1)
 def _insecure_tls_allowed() -> bool:
-    """Return True when dev/lab insecure TLS overrides are explicitly enabled."""
+    """Return True when dev/lab insecure TLS overrides are explicitly enabled.
+
+    Cached per process; changing the setting requires an input restart.
+    """
     return _is_true(
         _read_ta_mqtt_settings_option("security", "allow_insecure_tls", "0")
     )
@@ -142,6 +160,67 @@ def _parse_positive_int(raw_value: Any, field_name: str) -> int:
     if parsed_value < 1:
         raise ValueError(f"{field_name} must be a positive integer.")
     return parsed_value
+
+
+def _parse_interval(
+    raw_value: Any, default: float = _DEFAULT_RECONNECT_INTERVAL_SECS
+) -> float:
+    """Parse the reconnect interval; fall back to *default* for -1, cron, junk."""
+    try:
+        parsed_value = float(str(raw_value).strip())
+    except (ValueError, TypeError):
+        return default
+    if not math.isfinite(parsed_value) or parsed_value <= 0:
+        return default
+    return parsed_value
+
+
+def _parse_port(raw_value: Any) -> int:
+    """Parse a TCP port, requiring 1-65535."""
+    try:
+        port = int(str(raw_value).strip())
+    except (ValueError, TypeError):
+        raise ValueError(f"Invalid broker port: {raw_value!r}.")
+    if not 1 <= port <= 65535:
+        raise ValueError(f"Broker port must be between 1 and 65535, got {port}.")
+    return port
+
+
+def _validate_hec_endpoint(endpoint: str) -> str:
+    """Return the stripped endpoint or raise ValueError when it is unsafe/invalid.
+
+    https is required; plain http is accepted only when allow_insecure_tls=1.
+    """
+    endpoint = (endpoint or "").strip()
+    try:
+        parsed = urllib.parse.urlsplit(endpoint)
+        hostname = parsed.hostname
+        parsed.port  # noqa: B018 - raises ValueError for an invalid port
+    except ValueError as exc:
+        raise ValueError(f"HEC Endpoint is not a valid URL: {exc}") from exc
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not hostname:
+        raise ValueError("HEC Endpoint must be an http(s) URL with a host name.")
+    if parsed.username or parsed.password:
+        raise ValueError("HEC Endpoint must not embed credentials.")
+    if scheme == "http":
+        _require_insecure_tls_allowed("Plain-http HEC Endpoint")
+    return endpoint
+
+
+@functools.lru_cache(maxsize=1)
+def _splunk_mgmt_ssl_context() -> ssl.SSLContext:
+    """Verified TLS context for the local Splunk management port.
+
+    Trusts Splunk's own CA ($SPLUNK_HOME/etc/auth/cacert.pem) when present, so
+    the session key is never sent over an unauthenticated connection. The
+    hostname check is skipped because the default server cert is not issued
+    for "localhost".
+    """
+    cafile = os.path.join(_splunk_home(), "etc", "auth", "cacert.pem")
+    ctx = ssl.create_default_context(cafile=cafile if os.path.isfile(cafile) else None)
+    ctx.check_hostname = False
+    return ctx
 
 
 def _decode_payload(payload_bytes: Any) -> Dict[str, Any]:
@@ -196,7 +275,13 @@ def _parse_json_object(payload_text: str) -> Dict[str, Any] | None:
 
 
 def _enrich_envelope_cim(fields: Dict[str, Any]) -> Dict[str, Any]:
-    """Add CIM-oriented envelope fields for IoT / Network Traffic models."""
+    """Add CIM-oriented envelope fields for IoT / Network Traffic models.
+
+    Security note: ``dvc``, ``src``, ``action`` and ``app`` are derived from the
+    MQTT topic path and broker name, which are chosen by whoever publishes to
+    the broker. Treat them as untrusted, publisher-controlled input in
+    searches, correlation rules and notable-event logic.
+    """
     topic = str(fields.get("topic", "") or "")
     parts = topic.split("/")
 
@@ -229,53 +314,41 @@ def _hec_event_parts(event_dict: Dict[str, Any]) -> tuple[Any, Dict[str, Any] | 
         return event_dict, None
 
     envelope = _enrich_envelope_cim(dict(event_dict))
-    if parsed_body is not None:
-        # Keep audit copy but avoid indexing the same JSON twice (event body + payload field).
-        payload_text = envelope.pop("payload", "")
-        if payload_text:
-            envelope["mqtt_payload"] = payload_text
+    # Keep audit copy but avoid indexing the same JSON twice (event body + payload field).
+    payload_text = envelope.pop("payload", "")
+    if payload_text:
+        envelope["mqtt_payload"] = payload_text
     return parsed_body, envelope
 
 
 def _get_broker_config(helper, broker_name: str) -> Dict[str, str]:
     """
     Retrieve a broker stanza from ``ta_mqtt_mqtt_broker.conf`` via the
-    Splunk REST API (splunklib).  The session key is provided by the UCC
-    helper context.
+    Splunk management REST API.  The session key is provided by the UCC
+    helper context and is only sent over a verified TLS connection.
     """
-    try:
-        import splunklib.client as splunk_client  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError(
-            "splunklib is not available.  "
-            "Run 'ucc-gen build' to install dependencies."
-        ) from exc
-
-    mgmt_port = int(os.environ.get("SPLUNK_MGMT_PORT", "8089"))
-    session_key = helper.context_meta.get("session_key", "")
-
-    service = splunk_client.connect(
-        host="localhost",
-        port=mgmt_port,
-        token=session_key,
-        owner="nobody",
-        app="TA-MQTT",
-        scheme="https",
-    )
-
     conf_name = "ta_mqtt_mqtt_broker"
+    path = (
+        f"/servicesNS/nobody/TA-MQTT/configs/conf-{conf_name}/"
+        f"{urllib.parse.quote(broker_name, safe='')}?output_mode=json"
+    )
+    not_found = ValueError(
+        f"Broker '{broker_name}' not found in {conf_name}.conf.  "
+        "Please create it on the Configuration → MQTT Brokers page."
+    )
     try:
-        stanza = service.confs[conf_name][broker_name]
-        content = dict(stanza.content)
-        # Remove Splunk internal metadata keys
-        for k in ("eai:acl", "eai:appName", "eai:userName"):
-            content.pop(k, None)
-        return content
-    except KeyError:
-        raise ValueError(
-            f"Broker '{broker_name}' not found in {conf_name}.conf.  "
-            "Please create it on the Configuration → MQTT Brokers page."
-        )
+        response = _splunk_rest_json(helper, "GET", path)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise not_found from exc
+        raise
+
+    entries = response.get("entry") or []
+    if not entries:
+        raise not_found
+    content = dict(entries[0].get("content", {}))
+    # Remove Splunk internal metadata keys (eai:acl, eai:appName, ...)
+    return {k: v for k, v in content.items() if not k.startswith("eai:")}
 
 
 def _splunk_rest_json(helper, method: str, path: str, payload=None) -> Dict[str, Any]:
@@ -295,12 +368,10 @@ def _splunk_rest_json(helper, method: str, path: str, payload=None) -> Dict[str,
         headers={"Authorization": f"Splunk {session_key}"},
         method=method,
     )
-    # Splunk management REST on localhost uses the default self-signed cert.
-    # codeql[py/request-without-certificate-validation]
     with urllib.request.urlopen(
         request,
         timeout=10,
-        context=ssl._create_unverified_context(),
+        context=_splunk_mgmt_ssl_context(),
     ) as response:
         response_body = response.read().decode("utf-8", errors="replace")
     if not response_body:
@@ -315,11 +386,16 @@ def _hec_token_name(stanza_name: str) -> str:
 def _get_input_stanza_name(helper) -> str:
     raw_stanza_names = helper.get_input_stanza_names()
     if isinstance(raw_stanza_names, str):
-        return raw_stanza_names
-    try:
-        return next(iter(raw_stanza_names))
-    except Exception:
-        return "splunk"
+        stanza_name = raw_stanza_names
+    else:
+        try:
+            stanza_name = next(iter(raw_stanza_names))
+        except (StopIteration, TypeError):
+            stanza_name = ""
+    stanza_name = str(stanza_name or "").strip()
+    if not stanza_name:
+        raise RuntimeError("Unable to determine the input stanza name.")
+    return stanza_name
 
 
 def _lookup_hec_token(helper, stanza_name: str) -> str:
@@ -353,37 +429,17 @@ def _create_hec_token(helper, stanza_name: str, index: str, sourcetype: str) -> 
     return response.get("entry", [{}])[0].get("content", {}).get("token", "")
 
 
-def _persist_input_hec_token(helper, stanza_name: str, hec_token: str) -> None:
-    try:
-        import splunklib.client as splunk_client  # type: ignore
-    except ImportError as exc:
-        raise RuntimeError("splunklib is not available.") from exc
-
-    mgmt_port = int(os.environ.get("SPLUNK_MGMT_PORT", "8089"))
-    session_key = helper.context_meta.get("session_key", "")
-    if not session_key:
-        raise RuntimeError("Splunk session key is not available.")
-
-    service = splunk_client.connect(
-        host="localhost",
-        port=mgmt_port,
-        token=session_key,
-        owner="nobody",
-        app="TA-MQTT",
-        scheme="https",
-    )
-    service.confs["inputs"][f"mqtt_subscriber://{stanza_name}"].update(
-        hec_token=hec_token
-    )
-
-
 def _ensure_runtime_hec_token(
     helper,
     stanza_name: str,
     index: str,
     sourcetype: str,
-    current_token: str,
 ) -> str:
+    """Return the active per-input HEC token, provisioning it when missing.
+
+    The token is resolved from Splunk at runtime and never persisted in
+    inputs.conf.
+    """
     actual_token = _lookup_hec_token(helper, stanza_name)
     if not actual_token:
         actual_token = _create_hec_token(helper, stanza_name, index, sourcetype)
@@ -392,12 +448,6 @@ def _ensure_runtime_hec_token(
                 f"Failed to provision a Splunk HEC token for input '{stanza_name}'."
             )
         helper.log_info(f"Provisioned Splunk HEC token for input '{stanza_name}'.")
-
-    if current_token != actual_token:
-        _persist_input_hec_token(helper, stanza_name, actual_token)
-        helper.log_info(
-            f"Updated persisted HEC token for input '{stanza_name}' to the active Splunk token."
-        )
 
     return actual_token
 
@@ -494,11 +544,15 @@ class _TLSSetup:
 class _EgressWriter:
     """Abstract egress writer interface for output strategy selection."""
 
+    events_sent = 0
+    events_failed = 0
+
     def write(self, event_dict: Dict[str, Any], host: str, port: int) -> None:
         raise NotImplementedError
 
-    def flush(self, force: bool = False) -> None:
+    def flush(self, force: bool = False) -> bool:
         del force
+        return False
 
     def close(self) -> None:
         self.flush(force=True)
@@ -512,6 +566,8 @@ class _ModInputSingleEventWriter(_EgressWriter):
         self._ew = ew
         self._sourcetype = sourcetype
         self._index = index
+        self.events_sent = 0
+        self.events_failed = 0
 
     def write(self, event_dict: Dict[str, Any], host: str, port: int) -> None:
         splunk_event = self._helper.new_event(
@@ -525,6 +581,19 @@ class _ModInputSingleEventWriter(_EgressWriter):
             unbroken=True,
         )
         self._ew.write_event(splunk_event)
+        self.events_sent += 1
+
+
+class _PendingBatch:
+    """A serialized HEC batch waiting for (re)delivery."""
+
+    __slots__ = ("payload", "events", "attempts", "next_attempt")
+
+    def __init__(self, payload: bytes, events: int) -> None:
+        self.payload = payload
+        self.events = events
+        self.attempts = 0
+        self.next_attempt = 0.0
 
 
 class _HecBatchWriter(_EgressWriter):
@@ -560,6 +629,11 @@ class _HecBatchWriter(_EgressWriter):
         self._buffer_bytes = 0
         self._last_flush_monotonic = time.monotonic()
 
+        # Batches awaiting (re)delivery, oldest first. Bounded by
+        # _MAX_PENDING_RETRY_BYTES so a long HEC outage cannot exhaust memory.
+        self._pending: "collections.deque[_PendingBatch]" = collections.deque()
+        self._pending_bytes = 0
+
         self._hec_batches_sent = 0
         self._hec_batches_failed = 0
         self._hec_events_sent = 0
@@ -567,6 +641,14 @@ class _HecBatchWriter(_EgressWriter):
         self._hec_retries = 0
         self._closed = False
         self._close_calls = 0
+
+    @property
+    def events_sent(self) -> int:
+        return self._hec_events_sent
+
+    @property
+    def events_failed(self) -> int:
+        return self._hec_events_failed
 
     def _build_hec_payload_line(
         self,
@@ -597,6 +679,10 @@ class _HecBatchWriter(_EgressWriter):
         ):
             self.flush(force=True)
 
+        if not self._buffer_lines:
+            # Start the flush timer when the first event of a batch arrives.
+            self._last_flush_monotonic = time.monotonic()
+
         self._buffer_lines.append(line)
         self._buffer_bytes += line_bytes
 
@@ -609,13 +695,15 @@ class _HecBatchWriter(_EgressWriter):
     def _build_ssl_context(self):
         if not self._endpoint.lower().startswith("https://"):
             return None
-        if self._verify_tls:
-            return ssl.create_default_context()
-        # Gated by allow_insecure_tls at collect_events(); intentional when allowed.
-        # codeql[py/request-without-certificate-validation]
-        return ssl._create_unverified_context()
+        ctx = ssl.create_default_context()
+        if not self._verify_tls:
+            # Gated by allow_insecure_tls at collect_events(); dev/lab only.
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+        return ctx
 
-    def _send_payload(self, payload: bytes, events_in_batch: int) -> None:
+    def _post(self, payload: bytes) -> None:
+        """Send one payload to HEC once; raise on any transport/HEC error."""
         headers = {
             "Authorization": f"Splunk {self._token}",
             "Content-Type": "application/json",
@@ -626,50 +714,93 @@ class _HecBatchWriter(_EgressWriter):
             headers=headers,
             method="POST",
         )
-        ssl_context = self._build_ssl_context()
+        with urllib.request.urlopen(
+            request,
+            timeout=_HEC_REQUEST_TIMEOUT_SECS,
+            context=self._build_ssl_context(),
+        ) as response:
+            status_code = response.getcode()
+            response_body = response.read().decode("utf-8", errors="replace")
 
-        last_error: Optional[Exception] = None
-        for attempt_index in range(self._retry_max_attempts):
-            try:
-                with urllib.request.urlopen(
-                    request,
-                    timeout=10,
-                    context=ssl_context,
-                ) as response:
-                    status_code = response.getcode()
-                    response_body = response.read().decode("utf-8", errors="replace")
+        if status_code != 200:
+            raise RuntimeError(
+                f"HEC HTTP status={status_code} body={response_body[:300]}"
+            )
 
-                if status_code != 200:
-                    raise RuntimeError(
-                        f"HEC HTTP status={status_code} body={response_body[:300]}"
-                    )
+        parsed_response = json.loads(response_body)
+        if int(parsed_response.get("code", 1)) != 0:
+            raise RuntimeError(
+                "HEC application error "
+                f"code={parsed_response.get('code')} "
+                f"text={parsed_response.get('text')}"
+            )
 
-                parsed_response = json.loads(response_body)
-                if int(parsed_response.get("code", 1)) != 0:
-                    raise RuntimeError(
-                        "HEC application error "
-                        f"code={parsed_response.get('code')} "
-                        f"text={parsed_response.get('text')}"
-                    )
-
-                self._hec_batches_sent += 1
-                self._hec_events_sent += events_in_batch
-                return
-            except Exception as exc:
-                last_error = exc
-                if attempt_index + 1 < self._retry_max_attempts:
-                    self._hec_retries += 1
-                    backoff_seconds = (
-                        self._retry_backoff_ms * (2**attempt_index)
-                    ) / 1000.0
-                    time.sleep(backoff_seconds)
-
+    def _drop_batch(self, batch: _PendingBatch, reason: str) -> None:
         self._hec_batches_failed += 1
-        self._hec_events_failed += events_in_batch
-        raise RuntimeError(f"HEC batch send failed after retries: {last_error}")
+        self._hec_events_failed += batch.events
+        self._helper.log_error(
+            f"HEC batch dropped events={batch.events} reason={reason}"
+        )
+
+    def _enqueue(self, payload: bytes, events: int) -> None:
+        self._pending.append(_PendingBatch(payload, events))
+        self._pending_bytes += len(payload)
+        while self._pending_bytes > _MAX_PENDING_RETRY_BYTES and len(self._pending) > 1:
+            oldest = self._pending.popleft()
+            self._pending_bytes -= len(oldest.payload)
+            self._drop_batch(oldest, "retry buffer full")
+
+    def _drain_pending(self, ignore_schedule: bool = False) -> None:
+        """Send due batches in order without sleeping.
+
+        Stops at the first failure so ordering is preserved; failed batches are
+        retried on later calls with exponential backoff until
+        ``retry_max_attempts`` is exhausted.
+        """
+        while self._pending:
+            batch = self._pending[0]
+            if not ignore_schedule and batch.next_attempt > time.monotonic():
+                return
+            try:
+                self._post(batch.payload)
+            except Exception as exc:
+                batch.attempts += 1
+                if batch.attempts >= self._retry_max_attempts:
+                    self._pending.popleft()
+                    self._pending_bytes -= len(batch.payload)
+                    self._drop_batch(
+                        batch, f"retries exhausted attempts={batch.attempts} error={exc}"
+                    )
+                else:
+                    self._hec_retries += 1
+                    backoff_seconds = min(
+                        _HEC_RETRY_BACKOFF_MAX_SECS,
+                        (self._retry_backoff_ms * (2 ** (batch.attempts - 1)))
+                        / 1000.0,
+                    )
+                    batch.next_attempt = time.monotonic() + backoff_seconds
+                    self._helper.log_warning(
+                        f"HEC batch send failed; will retry in {backoff_seconds:.2f}s "
+                        f"events={batch.events} attempt={batch.attempts} error={exc}"
+                    )
+                return
+
+            self._pending.popleft()
+            self._pending_bytes -= len(batch.payload)
+            self._hec_batches_sent += 1
+            self._hec_events_sent += batch.events
+            self._helper.log_debug(
+                f"HEC batch sent events={batch.events} bytes={len(batch.payload)} "
+                f"retries_total={self._hec_retries}"
+            )
 
     def flush(self, force: bool = False) -> bool:
-        """Flush the buffer if conditions are met.  Returns True if a flush was performed."""
+        """Deliver pending batches and, when due, the current buffer.
+
+        Never sleeps. Returns True if the buffer was turned into a batch.
+        """
+        self._drain_pending()
+
         if not self._buffer_lines:
             return False
 
@@ -683,26 +814,12 @@ class _HecBatchWriter(_EgressWriter):
                 return False
 
         lines = self._buffer_lines
-        buffered_bytes = self._buffer_bytes
         self._buffer_lines = []
         self._buffer_bytes = 0
         self._last_flush_monotonic = time.monotonic()
 
-        payload = ("\n".join(lines) + "\n").encode("utf-8")
-        events_in_batch = len(lines)
-
-        try:
-            self._send_payload(payload=payload, events_in_batch=events_in_batch)
-            self._helper.log_debug(
-                "HEC batch sent "
-                f"events={events_in_batch} bytes={buffered_bytes} "
-                f"retries_total={self._hec_retries}"
-            )
-        except Exception as exc:
-            self._helper.log_error(
-                "HEC batch flush failed; dropping buffered events "
-                f"events={events_in_batch} error={exc}"
-            )
+        self._enqueue(("\n".join(lines) + "\n").encode("utf-8"), len(lines))
+        self._drain_pending()
         return True
 
     def close(self) -> None:
@@ -720,6 +837,15 @@ class _HecBatchWriter(_EgressWriter):
 
         try:
             flushed_on_close = self.flush(force=True)
+            deadline = time.monotonic() + _CLOSE_DRAIN_TIMEOUT_SECS
+            while self._pending and time.monotonic() < deadline:
+                self._drain_pending(ignore_schedule=True)
+                if self._pending:
+                    time.sleep(min(1.0, self._retry_backoff_ms / 1000.0))
+            while self._pending:
+                abandoned = self._pending.popleft()
+                self._pending_bytes -= len(abandoned.payload)
+                self._drop_batch(abandoned, "undelivered at shutdown")
         finally:
             self._closed = True
             self._helper.log_info(
@@ -805,13 +931,9 @@ def validate_input(helper, definition) -> None:
     except (ValueError, TypeError):
         raise ValueError("QoS must be 0, 1, or 2.")
 
-    interval_raw = params.get("interval", "30")
-    try:
-        interval = int(interval_raw)
-        if interval < 1:
-            raise ValueError
-    except (ValueError, TypeError):
-        raise ValueError("Reconnect Interval must be a positive integer.")
+    # Reconnect interval is validated by the REST handler (-1, decimals and cron
+    # are accepted by UCC); the runtime falls back to a default for non-positive
+    # or non-numeric values.
 
     batch_mode = _is_true(params.get("batch_mode", "1"))
     output_mode = "hec_batch" if batch_mode else "modinput_single_event"
@@ -822,14 +944,7 @@ def validate_input(helper, definition) -> None:
             raise ValueError(
                 "HEC Endpoint is required when Batch Output Mode is enabled."
             )
-
-        hec_token = str(params.get("hec_token", "")).strip()
-        if hec_token and not _HEC_TOKEN_REGEX.fullmatch(hec_token):
-            raise ValueError(
-                "HEC Token must be 1-64 chars and contain only letters, "
-                "digits, or '-'."
-            )
-
+        _validate_hec_endpoint(hec_endpoint)
     _parse_positive_int(
         params.get("hec_batch_max_events", "500"),
         "HEC Batch Max Events",
@@ -883,7 +998,7 @@ def collect_events(helper, ew) -> None:
         helper.get_arg("hec_endpoint")
         or "https://localhost:8088/services/collector/event"
     ).strip()
-    hec_token = (helper.get_arg("hec_token") or "").strip()
+    hec_token = ""
     hec_verify_tls = _is_true(helper.get_arg("hec_verify_tls") or "1")
     if not hec_verify_tls:
         _require_insecure_tls_allowed("HEC TLS verification disabled")
@@ -915,7 +1030,7 @@ def collect_events(helper, ew) -> None:
     client_id = helper.get_arg("mqtt_client_id") or ""
     if str(client_id).strip().lower() == "auto":
         client_id = ""
-    interval = int(helper.get_arg("interval") or 30)
+    interval = _parse_interval(helper.get_arg("interval"))
     stanza_name = _get_input_stanza_name(helper)
 
     # Derive a unique, deterministic client ID from the input stanza name
@@ -924,19 +1039,16 @@ def collect_events(helper, ew) -> None:
         client_id = f"splunk-ta-mqtt-{stanza_name}"
 
     if output_mode == "hec_batch":
-        if not hec_endpoint:
-            helper.log_error("output_mode='hec_batch' requires hec_endpoint.")
-            return
         try:
+            hec_endpoint = _validate_hec_endpoint(hec_endpoint)
             hec_token = _ensure_runtime_hec_token(
                 helper=helper,
                 stanza_name=stanza_name,
                 index=index,
                 sourcetype=sourcetype,
-                current_token=hec_token,
             )
         except Exception as exc:
-            helper.log_error(f"Unable to provision a valid HEC token: {exc}")
+            helper.log_error(f"Unable to configure HEC output: {exc}")
             return
 
     helper.log_info(
@@ -953,7 +1065,11 @@ def collect_events(helper, ew) -> None:
         return
 
     host = broker_cfg.get("host", "localhost").strip()
-    port = int(broker_cfg.get("port", "1883"))
+    try:
+        port = _parse_port(broker_cfg.get("port", "1883"))
+    except ValueError as exc:
+        helper.log_error(f"Invalid broker configuration: {exc}")
+        return
     username = (broker_cfg.get("username", "") or "").strip()
     password = (broker_cfg.get("password", "") or "").strip()
 
@@ -965,10 +1081,12 @@ def collect_events(helper, ew) -> None:
     )
 
     shutdown_evt = threading.Event()
+    disconnected_evt = threading.Event()
     stats_lock = threading.Lock()
     runtime_stats: Dict[str, Any] = {
         "messages_received": 0,
         "messages_written": 0,
+        "messages_failed": 0,
         "messages_dropped": 0,
         "reconnect_attempts": 0,
         "reconnect_consecutive_failures": 0,
@@ -979,6 +1097,7 @@ def collect_events(helper, ew) -> None:
         "last_health_log": time.monotonic(),
         "last_logged_received": 0,
         "last_logged_written": 0,
+        "last_logged_failed": 0,
         "last_logged_dropped": 0,
         "last_logged_reconnects": 0,
         "lag_window_count": 0,
@@ -1003,16 +1122,21 @@ def collect_events(helper, ew) -> None:
                 runtime_stats["queue_high_water"], queue_depth
             )
 
-    def _record_write(lag_seconds: float) -> None:
+    def _record_lag(lag_seconds: float) -> None:
         now_monotonic = time.monotonic()
         with stats_lock:
-            runtime_stats["messages_written"] += 1
             runtime_stats["lag_window_count"] += 1
             runtime_stats["lag_window_sum"] += lag_seconds
             runtime_stats["lag_window_max"] = max(
                 runtime_stats["lag_window_max"], lag_seconds
             )
             runtime_stats["last_write_monotonic"] = now_monotonic
+
+    def _sync_egress_counts() -> None:
+        # Written/failed reflect confirmed delivery, not merely buffered events.
+        with stats_lock:
+            runtime_stats["messages_written"] = egress_writer.events_sent
+            runtime_stats["messages_failed"] = egress_writer.events_failed
 
     def _record_reconnect_attempt() -> None:
         with stats_lock:
@@ -1046,6 +1170,7 @@ def collect_events(helper, ew) -> None:
             )
 
     def _maybe_log_health(force: bool = False) -> None:
+        _sync_egress_counts()
         now_monotonic = time.monotonic()
         queue_depth = _safe_qsize()
         if queue_depth >= 0:
@@ -1065,6 +1190,9 @@ def collect_events(helper, ew) -> None:
             )
             written_delta = (
                 runtime_stats["messages_written"] - runtime_stats["last_logged_written"]
+            )
+            failed_delta = (
+                runtime_stats["messages_failed"] - runtime_stats["last_logged_failed"]
             )
             dropped_delta = (
                 runtime_stats["messages_dropped"] - runtime_stats["last_logged_dropped"]
@@ -1093,6 +1221,7 @@ def collect_events(helper, ew) -> None:
             runtime_stats["last_health_log"] = now_monotonic
             runtime_stats["last_logged_received"] = runtime_stats["messages_received"]
             runtime_stats["last_logged_written"] = runtime_stats["messages_written"]
+            runtime_stats["last_logged_failed"] = runtime_stats["messages_failed"]
             runtime_stats["last_logged_dropped"] = runtime_stats["messages_dropped"]
             runtime_stats["last_logged_reconnects"] = runtime_stats[
                 "reconnect_attempts"
@@ -1117,7 +1246,8 @@ def collect_events(helper, ew) -> None:
         helper.log_info(
             "MQTT runtime summary "
             f"broker={broker_name!r} recv_delta={received_delta} "
-            f"written_delta={written_delta} dropped_delta={dropped_delta} "
+            f"written_delta={written_delta} failed_delta={failed_delta} "
+            f"dropped_delta={dropped_delta} "
             f"reconnect_delta={reconnect_delta} queue_depth={queue_depth} "
             f"queue_capacity={queue_maxsize} "
             f"reconnect_consecutive_failures={reconnect_consecutive_failures} "
@@ -1159,8 +1289,11 @@ def collect_events(helper, ew) -> None:
             helper.log_warning(
                 f"Unexpected disconnection from {host}:{port}  "
                 f"rc={_mqtt_rc_value(reason_code)}.  "
-                f"Will retry in {interval}s."
+                "Leaving the drain loop to reconnect with backoff."
             )
+        # Wake the drain loop so the outer reconnect/backoff logic engages
+        # instead of relying on paho's unbounded auto-reconnect.
+        disconnected_evt.set()
 
     def on_subscribe(client, userdata, mid, reason_code_list, properties):
         del client, userdata, mid, properties
@@ -1171,7 +1304,17 @@ def collect_events(helper, ew) -> None:
 
     def on_message(client, userdata, msg):
         """Decode payload and push a structured dict onto the event queue."""
-        payload_fields = _decode_payload(getattr(msg, "payload", b""))
+        payload_bytes = getattr(msg, "payload", b"")
+        truncation_fields: Dict[str, Any] = {}
+        if isinstance(payload_bytes, (bytes, bytearray)) and (
+            len(payload_bytes) > _MAX_PAYLOAD_BYTES
+        ):
+            truncation_fields = {
+                "payload_truncated": True,
+                "payload_original_bytes": len(payload_bytes),
+            }
+            payload_bytes = bytes(payload_bytes[:_MAX_PAYLOAD_BYTES])
+        payload_fields = _decode_payload(payload_bytes)
 
         event_dict = {
             "broker": broker_name,
@@ -1181,6 +1324,7 @@ def collect_events(helper, ew) -> None:
             "qos": msg.qos,
             "retain": bool(msg.retain),
             **payload_fields,
+            **truncation_fields,
         }
         try:
             event_q.put_nowait((time.monotonic(), event_dict))
@@ -1238,6 +1382,19 @@ def collect_events(helper, ew) -> None:
             helper.log_debug("TLS disabled — plain TCP connection.")
 
         # ── Main loop ─────────────────────────────────────────────────────
+        def _request_shutdown(signum, frame):
+            del frame
+            helper.log_info(f"Received signal {signum}; shutting down.")
+            shutdown_evt.set()
+
+        previous_handlers = {}
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                previous_handlers[sig] = signal.signal(sig, _request_shutdown)
+            except ValueError:
+                # Not the main thread; the host process owns signal handling.
+                pass
+
         has_attempted_connection = False
         consecutive_failures = 0
         reconnect_sleep_seconds = float(interval)
@@ -1249,6 +1406,7 @@ def collect_events(helper, ew) -> None:
                 else:
                     has_attempted_connection = True
                 helper.log_info(f"Connecting to {host}:{port} …")
+                disconnected_evt.clear()
                 client.connect(host, port, keepalive=60)
                 consecutive_failures = 0
                 reconnect_sleep_seconds = float(interval)
@@ -1258,12 +1416,15 @@ def collect_events(helper, ew) -> None:
                 client.loop_start()
 
                 # Drain the event queue, writing events to Splunk
-                while not shutdown_evt.is_set():
+                while not shutdown_evt.is_set() and not disconnected_evt.is_set():
                     try:
                         first_enqueued_at, first_event_dict = event_q.get(
                             timeout=_QUEUE_GET_TIMEOUT_SECS
                         )
                     except queue.Empty:
+                        # Quiet topic: still flush partial batches by time and
+                        # retry any batches HEC previously rejected.
+                        egress_writer.flush(force=False)
                         _maybe_log_health()
                         continue
 
@@ -1276,10 +1437,13 @@ def collect_events(helper, ew) -> None:
 
                     for enqueued_at, event_dict in pending_items:
                         egress_writer.write(event_dict=event_dict, host=host, port=port)
-                        _record_write(max(0.0, time.monotonic() - enqueued_at))
+                        _record_lag(max(0.0, time.monotonic() - enqueued_at))
 
                     egress_writer.flush(force=False)
                     _maybe_log_health()
+
+                if disconnected_evt.is_set() and not shutdown_evt.is_set():
+                    raise ConnectionError(f"Lost connection to {host}:{port}")
 
             except Exception as exc:
                 loop_had_error = True
@@ -1321,13 +1485,17 @@ def collect_events(helper, ew) -> None:
                         f"cooldown_s={reconnect_sleep_seconds:.1f}"
                     )
             finally:
-                # Always stop paho's network thread before sleeping / exiting
+                # Always stop paho's network thread before sleeping / exiting.
+                # Buffered events stay in the writer and are flushed by time
+                # (or on close) rather than forcing a full retry cycle here.
                 try:
-                    egress_writer.flush(force=True)
                     client.loop_stop()
+                except Exception as stop_exc:
+                    helper.log_warning(f"Error stopping MQTT network loop: {stop_exc}")
+                try:
                     client.disconnect()
-                except Exception:
-                    pass
+                except Exception as disc_exc:
+                    helper.log_debug(f"Error during MQTT disconnect: {disc_exc}")
             if not shutdown_evt.is_set():
                 sleep_before_retry = (
                     reconnect_sleep_seconds if loop_had_error else float(interval)
@@ -1336,8 +1504,22 @@ def collect_events(helper, ew) -> None:
                     f"Waiting {sleep_before_retry:.1f}s before reconnecting to "
                     f"{host}:{port}."
                 )
-                time.sleep(sleep_before_retry)
-        egress_writer.close()
+                # Interruptible by SIGTERM/SIGINT; keep flushing during outages.
+                wait_deadline = time.monotonic() + sleep_before_retry
+                while not shutdown_evt.is_set():
+                    remaining = wait_deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    shutdown_evt.wait(min(remaining, _QUEUE_GET_TIMEOUT_SECS))
+                    try:
+                        egress_writer.flush(force=False)
+                    except Exception as flush_exc:
+                        helper.log_warning(f"Flush during reconnect wait failed: {flush_exc}")
+        try:
+            egress_writer.close()
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
 
     _maybe_log_health(force=True)
     helper.log_info(f"MQTT input for broker '{broker_name}' stopped.")
