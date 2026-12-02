@@ -60,8 +60,8 @@ Prerelease stream (`build-<shortsha>` on `main` pushes): see [Prerelease Policy]
 - Builds run on every push to `main` and `develop`, and on pull requests targeting those branches.
 - Python is pinned to `3.13` in CI.
 - Build version is read from `package/app.manifest` and passed to `ucc-gen build --ta-version`.
-- UCC framework is pinned in `requirements-build.txt` (currently `6.5.0`).
-- `ucc-gen validate` runs on the built add-on before packaging (AppInspect).
+- UCC framework is pinned in `requirements-build.txt` (currently `6.6.1`).
+- `ucc-gen validate` runs on the built add-on before packaging (AppInspect). AppInspect is installed separately in CI (own venv, `requirements-appinspect.txt`) because ucc-gen 6.6.x no longer installs it.
 - Output is packaged as `TA-MQTT-<version>.spl`.
 - On `main` pushes, CI publishes a prerelease stream with immutable per-commit tags (`build-<shortsha>`); see [Prerelease Policy](docs/prereleases.md) for retention (10 builds).
 - On semantic tags `vX.Y.Z`, CI publishes a stable GitHub Release.
