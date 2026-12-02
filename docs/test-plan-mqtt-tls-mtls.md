@@ -14,7 +14,7 @@ Also validate failure behavior when certificates are invalid or missing.
 ## Preconditions
 
 - Splunk + TA-MQTT running
-- Broker reachable at `192.168.1.21`
+- Broker reachable at `broker.example.com`
 - TLS listener available on broker (typically `8883`)
 - Test CA, broker cert/key, and client cert/key prepared
 - Admin credentials for Splunk management API
@@ -39,7 +39,7 @@ Create two broker stanzas in TA-MQTT configuration:
 ### A1. TLS server-validated stanza
 
 - name: `mc_tls`
-- host: `192.168.1.21`
+- host: `broker.example.com`
 - port: `8883`
 - use_tls: `1`
 - skip_verify: `0`
@@ -50,7 +50,7 @@ Create two broker stanzas in TA-MQTT configuration:
 ### A2. mTLS stanza
 
 - name: `mc_mtls`
-- host: `192.168.1.21`
+- host: `broker.example.com`
 - port: `8883`
 - use_tls: `1`
 - skip_verify: `0`

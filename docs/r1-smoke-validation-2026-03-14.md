@@ -1,5 +1,7 @@
 # R1 Smoke Validation — 2026-03-14
 
+> **Historical document.** Written during the R1 batch-egress work (2026-03). Retry behavior, token handling and metrics have since changed (see `CHANGELOG.md` and [Configuration and Events](configuration-and-events.md)); `artifacts/` files referenced here are local and not tracked in the repository.
+
 ## Scope
 
 Quick functional smoke validation of the new per-input batch-mode switch in:
@@ -182,7 +184,7 @@ Subscriber-side runtime summary rollup (`index=_internal`):
 
 Important test-context note:
 
-- An earlier 5000 msgs/s run showed `0` indexed because the active input broker was pointing to an external host (`192.168.1.21`) instead of local `mosquitto`.
+- An earlier 5000 msgs/s run showed `0` indexed because the active input broker was pointing to an external host (`broker.example.com`) instead of local `mosquitto`.
 - After repointing broker stanza `mc` to `mosquitto:1883` and restarting Splunk, the retest above produced full end-to-end coverage.
 
 ## Next Validation Steps

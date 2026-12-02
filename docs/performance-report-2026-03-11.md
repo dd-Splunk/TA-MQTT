@@ -1,5 +1,7 @@
 # TA-MQTT Performance Test Report (2026-03-11)
 
+> **Historical document.** Results were measured in 2026-03 on the pre-batch egress path and are kept for reference only; current behavior is described in [Configuration and Events](configuration-and-events.md). `artifacts/` logs referenced here are local and not tracked.
+
 ## Scope
 
 This report summarizes high-throughput MQTT publisher testing performed on the local Docker stack and documents the bottlenecks found, the fixes applied, and the resulting throughput limits.

@@ -1,5 +1,7 @@
 # TA-MQTT — Executive Summary (FR)
 
+> **Historical document.** Written during the R1 batch-egress work (2026-03). Retry behavior, token handling and metrics have since changed (see `CHANGELOG.md` and [Configuration and Events](configuration-and-events.md)); `artifacts/` files referenced here are local and not tracked in the repository.
+
 Date: 2026-03-14  
 Objet: Synthèse décisionnelle de la revue statique du TA Custom
 

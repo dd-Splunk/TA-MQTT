@@ -4,6 +4,30 @@ All notable changes to TA-MQTT should be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- HEC batch writer no longer drops events on a failed POST: failed batches stay in a bounded retry buffer and are retried with non-blocking exponential backoff; `messages_written` now counts only confirmed deliveries and `messages_failed` is tracked separately.
+- Partial batches now flush by time on quiet topics; SIGTERM/SIGINT trigger a final flush on shutdown.
+- Mid-session broker disconnects now exit the drain loop so reconnect backoff/cooldown applies; the reconnect wait is interruptible and no longer force-flushes in `finally`.
+- Reconnect interval parsing tolerates `-1`, decimals and cron values; broker port is range-checked; the input stanza name is required (no `splunk` fallback); `hec_retry_max_attempts` must be >= 1.
+- `props.conf`: topic-derived `dvc` / `mqtt_message_type` now use `REPORT-` (they referenced transforms with `EXTRACT-`).
+
+### Security
+
+- Splunk management REST calls verify TLS against `$SPLUNK_HOME/etc/auth/cacert.pem` instead of an unverified context; broker config is read via REST rather than splunklib.
+- The HEC token is no longer persisted in `inputs.conf` (resolved at runtime); the `hec_token` field was removed from the UI/REST model.
+- `hec_endpoint` is validated (https required; http only with `allow_insecure_tls`; no embedded credentials).
+- Per-message payload capped at 256 KiB (truncated, flagged with `payload_truncated`).
+- Documented that topic-derived CIM fields (`dvc`, `src`, `action`, `app`) are publisher-controlled.
+
+### Added
+
+- `tests/` pytest suite for payload/CIM helpers and the HEC batch writer; run in CI.
+
+### Removed
+
+- Untracked generated `tools/certs/mosquitto/*` files (directory is gitignored).
+
 ## [2.4.2] - 2026-07-11
 
 ### Added in 2.4.2
