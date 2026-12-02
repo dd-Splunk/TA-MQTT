@@ -99,6 +99,12 @@ jobs:
               shell: bash
               run: |
                   set -euo pipefail
+                  # pip >= 26.2 rejects `pip show --version`, which ucc-gen 6.5.0 uses
+                  # to detect splunktaucclib. ucc-gen also runs `pip install --upgrade pip`,
+                  # so hold pip back with a constraint for the rest of the job.
+                  echo "pip<26.2" > "${RUNNER_TEMP}/pip-constraints.txt"
+                  echo "PIP_CONSTRAINT=${RUNNER_TEMP}/pip-constraints.txt" >> "$GITHUB_ENV"
+                  export PIP_CONSTRAINT="${RUNNER_TEMP}/pip-constraints.txt"
                   ./.venv/bin/pip install --upgrade pip
                   ./.venv/bin/pip install -r requirements-build.txt
 
