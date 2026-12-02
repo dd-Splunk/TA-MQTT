@@ -27,6 +27,11 @@ All notable changes to TA-MQTT should be documented in this file.
 - HEC tokens are encrypted; existing plaintext `hec_token` values are migrated automatically by the UCC REST handler on first listing (no manual step).
 - Local splunkd calls fail if splunkd uses a certificate not signed by `cacert.pem`; add that CA to `cacert.pem` or (dev/lab only) set `allow_insecure_tls=1`.
 
+### Fixed in Unreleased
+
+- Search-time CIM extractions in `props.conf`: the invalid `EXTRACT-dvc = dvc_from_topic` / `EXTRACT-mqtt_message_type = ...` lines (a transforms stanza name used as an inline regex, which extracted nothing) are replaced by `EVAL-dvc`, `EVAL-src`, `EVAL-mqtt_message_type` and `EVAL-action` fallbacks (`coalesce(<field>, <topic segment>)`, same limits as the ingest code, null-safe when `topic` is missing). Non-JSON events (whole envelope in `_raw`, `topic` known only after `KV_MODE=json`) now get these fields; JSON events keep their indexed values. The unused `dvc_from_topic` / `mqtt_message_type_from_topic` stanzas are removed from `transforms.conf`.
+- `app.manifest` no longer declares the Interprocess Messaging / Network Traffic CIM data models: the add-on ships no `eventtypes.conf` / `tags.conf`, so it does not populate them. Docs (`docs/configuration-and-events.md`) describe the per-event-shape behaviour and the remaining limits (no `app`/`transport` fallback for non-JSON events).
+
 ### Changed in Unreleased
 
 - `tools/run_perf_tests.sh` reads Splunk credentials from `.env`; `tools/jmeter/README.md` documents the automated run.

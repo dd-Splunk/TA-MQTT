@@ -167,21 +167,49 @@ Reload `props.conf` / `transforms.conf` without restarting Splunk:
 http://localhost:8000/en-US/debug/refresh
 ```
 
-CIM aliases in `props.conf` (search-time, app TA-MQTT) :
+Champs CIM dans `props.conf` (search-time, app TA-MQTT) :
 
-| Champ CIM | Source |
-|-----------|--------|
-| `dest` | FIELDALIAS ← `mqtt_host` |
-| `dest_port` | FIELDALIAS ← `port` |
-| `src`, `dvc` | 3ᵉ segment du topic, uniquement s'il est alphanumérique ASCII et ≤ 64 caractères (ingest HEC + EXTRACT fallback) |
-| `app` | nom de connexion `broker` (ingest HEC) |
-| `action` | 4ᵉ segment du topic, uniquement s'il correspond à `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}` (ingest HEC ; aussi `mqtt_message_type`) |
-| `transport` | constante `mqtt` (ingest HEC) |
+| Champ CIM | Événements JSON (HEC `fields`) | Événements non-JSON (enveloppe complète en `_raw`) |
+|-----------|--------------------------------|-----------------------------------------------------|
+| `dest` | FIELDALIAS ← `mqtt_host` | FIELDALIAS ← `mqtt_host` (via `KV_MODE=json`) |
+| `dest_port` | FIELDALIAS ← `port` | FIELDALIAS ← `port` (via `KV_MODE=json`) |
+| `src`, `dvc` | champ indexé à l'ingest (3ᵉ segment du topic) | `EVAL` de repli : 3ᵉ segment du topic |
+| `action`, `mqtt_message_type` | champ indexé à l'ingest (4ᵉ segment du topic) | `EVAL` de repli : 4ᵉ segment du topic |
+| `app` | champ indexé à l'ingest (nom de connexion `broker`) | non renseigné (pas de repli search-time) |
+| `transport` | champ indexé à l'ingest (constante `mqtt`) | non renseigné (pas de repli search-time) |
+
+Règles appliquées à l'ingest **et** par les `EVAL` de repli (identiques) :
+
+- le topic doit avoir au moins 4 segments (`a/b/<dvc>/<type>[/…]`) : `home/livingroom/temperature`
+  (3 segments) ne produit ni `dvc`/`src` ni `action`/`mqtt_message_type` ;
+- `dvc`/`src` : 3ᵉ segment, uniquement alphanumérique ASCII (`[A-Za-z0-9]`) et ≤ 64 caractères ;
+- `action`/`mqtt_message_type` : 4ᵉ segment, uniquement s'il correspond à
+  `[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}`.
+
+Exemples : `home/devices/0123549ADEAA1D11EE/telemetry` → `dvc`=`src`=`0123549ADEAA1D11EE`,
+`action`=`mqtt_message_type`=`telemetry` ; `factory/line1/sensor/x` → `dvc`=`src`=`sensor`,
+`action`=`mqtt_message_type`=`x`.
 
 Les segments de topic sont contrôlés par l'éditeur MQTT : un segment hors de ces
-règles (Unicode, espaces, `=`, longueur > 64…) n'alimente pas `dvc`/`src` ni
-`action`/`mqtt_message_type`. Les regex search-time de `transforms.conf`
-(`dvc_from_topic`, `mqtt_message_type_from_topic`) appliquent les mêmes limites.
+règles (Unicode, espaces, `=`, longueur > 64…) n'alimente pas ces champs.
+
+Notes de conception et limites :
+
+- Les replis sont des champs calculés `EVAL-<champ> = coalesce(<champ>, …)` et non des
+  `EXTRACT`/`REPORT` : `topic` n'existe pour les événements non-JSON qu'après
+  `KV_MODE=json`, donc après les extractions `EXTRACT`/`REPORT`. Les champs calculés
+  sont évalués après toutes les extractions ; la valeur indexée ou déjà extraite est
+  conservée, et un `topic` absent donne simplement un champ vide. `transforms.conf`
+  ne définit donc plus aucune transformation.
+- Les quatre `EVAL` sont volontairement autonomes (ils ne dépendent pas les uns des autres).
+- `app` et `transport` n'ont pas de repli search-time : ils n'existent que pour les
+  événements JSON (indexés à l'ingest).
+- Le add-on ne fournit ni `eventtypes.conf` ni `tags.conf` : il n'alimente donc
+  **pas** les data models CIM (Network Traffic, Interprocess Messaging), qui
+  exigent des event types et tags (par ex. `network` / `communicate`). Les champs
+  ci-dessus sont alignés sur les noms CIM, mais pour alimenter un data model il faut
+  définir eventtypes/tags dans une app d'environnement. `app.manifest` ne déclare
+  donc aucune conformité CIM.
 
 ## Search Examples
 

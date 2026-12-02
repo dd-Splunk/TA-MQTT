@@ -24,16 +24,7 @@
       ],
       "developmentStatus": "Beta"
     },
-    "commonInformationModels": [
-      {
-        "name": "Interprocess Messaging",
-        "version": "6.1.0"
-      },
-      {
-        "name": "Network Traffic",
-        "version": "6.1.0"
-      }
-    ],
+    "commonInformationModels": [],
     "license": {
       "name": "Apache-2.0",
       "uri": "https://www.apache.org/licenses/LICENSE-2.0"
@@ -42,7 +33,7 @@
       "name": "",
       "url": null
     },
-    "releaseNotes": "* HEC event model: JSON MQTT bodies indexed as _raw (KV_MODE=json); envelope metadata in HEC fields.\n* CIM envelope fields at ingest (src, dvc, app, action, transport) plus FIELDALIAS dest/dest_port and topic EXTRACT fallbacks.\n* Search view shows CIM and telemetry columns; transforms.conf added for topic parsing."
+    "releaseNotes": "* HEC event model: JSON MQTT bodies indexed as _raw (KV_MODE=json); envelope metadata in HEC fields.\n* CIM envelope fields at ingest (src, dvc, app, action, transport) plus FIELDALIAS dest/dest_port and search-time EVAL fallbacks for src, dvc, action and mqtt_message_type derived from the topic.\n* Search view shows CIM and telemetry columns."
   },
   "dependencies": null,
   "tasks": null,
