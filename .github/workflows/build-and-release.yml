@@ -102,6 +102,13 @@ jobs:
                   ./.venv/bin/pip install --upgrade pip
                   ./.venv/bin/pip install -r requirements-build.txt
 
+                  # AppInspect is installed in its own venv (ucc-gen >=6.6.0 no
+                  # longer installs it) and exposed on PATH for `ucc-gen validate`.
+                  python3 -m venv "${RUNNER_TEMP}/appinspect-venv"
+                  "${RUNNER_TEMP}/appinspect-venv/bin/pip" install --upgrade pip
+                  "${RUNNER_TEMP}/appinspect-venv/bin/pip" install -r requirements-appinspect.txt
+                  echo "${RUNNER_TEMP}/appinspect-venv/bin" >> "$GITHUB_PATH"
+
             - name: Build add-on
               shell: bash
               run: |

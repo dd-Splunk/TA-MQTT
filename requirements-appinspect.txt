@@ -1,0 +1,13 @@
+# AppInspect for `ucc-gen validate` (CI-only tool, never bundled in the .spl).
+# ucc-gen >=6.6.0 no longer depends on splunk-appinspect, so install this into a
+# SEPARATE venv and put its bin directory on PATH.
+#
+# Minimums below fix known advisories in transitive dependencies:
+#   click>=8.3.3  CVE-2026-7246 (click.edit command injection, VULN-87175)
+# The residual lxml XXE advisory cannot be fixed under appinspect 4.x; accepted
+# because this is a CI-only validator.
+
+splunk-appinspect==4.4.0
+click>=8.3.3
+mako>=1.4.2
+semver>=3.1.3
